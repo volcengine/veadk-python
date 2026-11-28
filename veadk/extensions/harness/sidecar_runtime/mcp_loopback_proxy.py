@@ -176,7 +176,12 @@ class SidecarMcpHttpRelay:
                     return
 
                 with response:
-                    payload = response.read()
+                    is_stream = (
+                        response.headers.get_content_type() == "text/event-stream"
+                    )
+                    # Retain legacy JSON framing normalization, but never wait
+                    # for an SSE response to finish before forwarding headers.
+                    payload = b"" if is_stream else response.read()
                     response_session_id = ""
                     response_session_header = ""
                     for name, value in response.headers.items():
@@ -201,11 +206,21 @@ class SidecarMcpHttpRelay:
                             self.send_header(name, value)
                     if response_session_id:
                         self.send_header("Mcp-Session-Id", response_session_id)
-                    self.send_header("Content-Length", str(len(payload)))
+                    if not is_stream:
+                        self.send_header("Content-Length", str(len(payload)))
+                    elif response.headers.get("Content-Length") is not None:
+                        self.send_header(
+                            "Content-Length", response.headers["Content-Length"]
+                        )
                     self.send_header("Connection", "close")
                     self.end_headers()
-                    if self.command != "HEAD" and payload:
-                        self.wfile.write(payload)
+                    if self.command != "HEAD":
+                        if is_stream:
+                            while chunk := response.read1(64 * 1024):
+                                self.wfile.write(chunk)
+                                self.wfile.flush()
+                        elif payload:
+                            self.wfile.write(payload)
                 if self.command == "DELETE" and session_id:
                     relay._forget_session(session_id)
                 self.close_connection = True

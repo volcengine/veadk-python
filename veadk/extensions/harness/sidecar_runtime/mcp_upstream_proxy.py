@@ -177,7 +177,9 @@ class ManagedMcpUpstreamRelay:
                     self.send_header("Connection", "close")
                     self.end_headers()
                     if self.command != "HEAD":
-                        while chunk := response.read(64 * 1024):
+                        # read(size) waits for size bytes or EOF, delaying SSE.
+                        # read1 returns available bytes after at most one read.
+                        while chunk := response.read1(64 * 1024):
                             self.wfile.write(chunk)
                             self.wfile.flush()
                 self.close_connection = True
