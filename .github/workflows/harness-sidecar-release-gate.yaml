@@ -105,7 +105,7 @@ jobs:
         shell: bash
         run: |
           set -euo pipefail
-          checks=(coverage lifecycle credentials release)
+          checks=(coverage lifecycle credentials release streaming)
           pids=()
           (
             python -m pytest -q \
@@ -184,6 +184,15 @@ jobs:
               tests/test_studio_release_server.py::test_tos_dependency_store_rejects_untrusted_agentkit_cli_url \
               tests/test_harness_sidecar_release_gate.py
           ) > "$RUNNER_TEMP/sidecar-release.log" 2>&1 &
+          pids+=("$!")
+
+          (
+            python -m pytest -q \
+              tests/extensions/harness/sidecar_runtime/test_streaming_relays.py \
+              tests/extensions/harness/sidecar_runtime/test_failover_proxy.py \
+              tests/extensions/harness/sidecar_runtime/test_mcp_upstream_proxy.py \
+              tests/extensions/harness/sidecar_runtime/test_mcp_loopback_proxy.py
+          ) > "$RUNNER_TEMP/sidecar-streaming.log" 2>&1 &
           pids+=("$!")
 
           status=0
