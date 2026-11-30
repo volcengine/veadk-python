@@ -17,13 +17,14 @@
 from __future__ import annotations
 
 import asyncio
+from enum import Enum
 from pathlib import Path
 from typing import Any
 
 from google.adk.skills import Frontmatter
 from google.adk.skills import Skill as ADKSkill
-from google.adk.skills import models as adk_skill_models
 from google.adk.skills import _utils as adk_skill_utils
+from google.adk.skills import models as adk_skill_models
 
 try:
     from google.adk.skills import SkillRegistry
@@ -39,6 +40,13 @@ from veadk.skills.telemetry import skill_identity
 from veadk.skills.utils import load_skills_from_cloud
 
 
+class SkillSearchMode(str, Enum):
+    ALL = "all"
+    EXACT = "exact"
+    SEMANTIC = "semantic"
+    RRF = "rrf"
+
+
 class VeSkillRegistry(SkillRegistry):
     """ADK ``SkillRegistry`` implementation for one remote VeADK skill space."""
 
@@ -47,6 +55,7 @@ class VeSkillRegistry(SkillRegistry):
         *,
         skill_source_id: str,
         cache_dir: Path | None = None,
+        search_mode: SkillSearchMode | str = SkillSearchMode.ALL,
     ) -> None:
         normalized_skill_source_id = skill_source_id.strip()
         if not normalized_skill_source_id or "," in normalized_skill_source_id:
@@ -54,13 +63,26 @@ class VeSkillRegistry(SkillRegistry):
 
         self.skill_source_id = normalized_skill_source_id
         self.cache_dir = cache_dir
+        self.search_mode = SkillSearchMode(search_mode)
+
+    @property
+    def _uses_search_filter(self) -> bool:
+        return (
+            self.search_mode != SkillSearchMode.ALL
+            and not self.skill_source_id.startswith("sp-")
+        )
 
     async def search_skills(self, *, query: str) -> list[Frontmatter]:
-        """Return all remote skills in this skill space, ignoring ``query``."""
-        del query
+        """Search the remote skill space using the configured search mode."""
+        search_filter = (
+            {"Query": query, "QueryMode": self.search_mode.value}
+            if self._uses_search_filter
+            else None
+        )
         skills = await asyncio.to_thread(
             load_skills_from_cloud,
             self.skill_source_id,
+            search_filter=search_filter,
         )
         return [self._to_frontmatter(skill) for skill in skills]
 
@@ -87,6 +109,8 @@ class VeSkillRegistry(SkillRegistry):
         return loaded
 
     def search_tool_description(self) -> str | None:
+        if self._uses_search_filter:
+            return f"Search the remote skill space using the query in {self.search_mode.value} mode."
         return (
             "Search all skills available in the configured VeADK remote skill space. "
             "The query is ignored; every remote skill is returned for discovery."
