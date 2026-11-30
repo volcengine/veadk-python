@@ -34,7 +34,7 @@ agent = Agent(
 )
 ```
 
-`VeSkillRegistry` accepts a `search_mode` parameter. The default value is `"all"`, which loads the frontmatter of every available skill under that skill space into the agent context. For AgentKit Skill Space, `"exact"` performs keyword-based exact search, `"semantic"` performs vector-based semantic search, and `"rrf"` performs hybrid search. SkillHub Skill Space does not support specifying a search mode.
+`VeSkillRegistry` accepts a `search_mode` parameter. The default value is `"all"`, which loads the frontmatter of every available skill under that skill space into the agent context. For AgentKit Skill Space, `"exact"` performs keyword-based exact search, `"semantic"` performs vector-based semantic search, and `"rrf"` performs hybrid search. SkillHub Skill Space does not yet support specifying a search mode.
 
 This path does not download every skill at initialization time. The cache only stores concrete downloaded skill versions; remote metadata is fetched again on every search / get, so remote version changes are picked up before loading.
 
