@@ -16,10 +16,11 @@ from __future__ import annotations
 
 import asyncio
 from pathlib import Path
+from unittest.mock import Mock
 
 import pytest
 
-from veadk.skills import VeSkillRegistry
+from veadk.skills import VeSkillRegistry, utils
 from veadk.skills import registry as registry_module
 from veadk.skills.skill import Skill as VeADKSkill
 
@@ -70,7 +71,10 @@ def test_registry_search_ignores_query_and_fetches_all_remote_skills(
         ),
     ]
 
-    def load_skills_from_cloud(skill_source_id: str) -> list[VeADKSkill]:
+    def load_skills_from_cloud(
+        skill_source_id: str, *, search_filter=None
+    ) -> list[VeADKSkill]:
+        assert search_filter is None
         calls.append(skill_source_id)
         return remote_skills
 
@@ -296,3 +300,59 @@ def test_registry_get_skill_raises_when_name_is_missing(
 
     with pytest.raises(ValueError, match="Skill 'missing' not found"):
         asyncio.run(registry.get_skill(name="missing"))
+
+
+@pytest.mark.parametrize("mode", [None, "all", "exact", "semantic", "rrf"])
+@pytest.mark.parametrize("query", ["", " find skill "])
+def test_space_search_request(monkeypatch, mode, query):
+    monkeypatch.delenv("SKILL_SPACE_POLICY", raising=False)
+    monkeypatch.setattr(utils, "_get_cloud_credentials", lambda: ("", "", ""))
+    request = Mock(
+        return_value={
+            "Items": [
+                {"Name": "beta", "Description": "Beta skill"},
+                {"Name": "alpha", "Description": "Alpha skill"},
+            ]
+        }
+    )
+    monkeypatch.setattr(utils, "ve_request", request)
+    options = {"search_mode": mode} if mode is not None else {}
+    registry = VeSkillRegistry(skill_source_id="ss-test", **options)
+
+    skills = asyncio.run(registry.search_skills(query=query))
+    assert [skill.name for skill in skills] == ["beta", "alpha"]
+    body = {"SkillSpaceId": "ss-test", "InnerTags": {"source": "sandbox"}}
+    if mode not in (None, "all"):
+        body["Filter"] = {"Query": query, "QueryMode": mode}
+    assert request.call_args.kwargs["request_body"] == body
+
+    with pytest.raises(ValueError, match="not found"):
+        asyncio.run(registry.get_skill(name="missing"))
+    assert "Filter" not in request.call_args.kwargs["request_body"]
+
+
+@pytest.mark.parametrize("mode", ["all", "exact", "semantic", "rrf"])
+def test_skillhub_search_request_ignores_mode(monkeypatch, mode):
+    monkeypatch.delenv("SKILL_SPACE_POLICY", raising=False)
+    request = Mock(return_value={"Items": [], "TotalCount": 0})
+    monkeypatch.setattr(utils, "_skillhub_request", request)
+    registry = VeSkillRegistry(skill_source_id="sp-test", search_mode=mode)
+    asyncio.run(registry.search_skills(query="hello"))
+    assert request.call_args.args[1]["Filter"] == {"SkillSpaceId": "sp-test"}
+    assert "query is ignored" in registry.search_tool_description()
+
+
+def test_registry_rejects_unknown_search_mode():
+    with pytest.raises(ValueError, match="unknown"):
+        VeSkillRegistry(skill_source_id="ss-test", search_mode="unknown")
+
+
+def test_filtered_search_returns_empty_on_request_error(monkeypatch):
+    monkeypatch.delenv("SKILL_SPACE_POLICY", raising=False)
+    monkeypatch.setattr(utils, "_get_cloud_credentials", lambda: ("", "", ""))
+    request = Mock(side_effect=RuntimeError("offline"))
+    monkeypatch.setattr(utils, "ve_request", request)
+    registry = VeSkillRegistry(skill_source_id="ss-test", search_mode="exact")
+
+    assert asyncio.run(registry.search_skills(query="hello")) == []
+    request.assert_called_once()

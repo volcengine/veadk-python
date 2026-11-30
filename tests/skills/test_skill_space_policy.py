@@ -128,7 +128,7 @@ def test_load_skills_from_cloud_applies_policy(
     monkeypatch.setattr(
         utils,
         "_load_skills_from_space_id",
-        lambda _space_id, *, raise_on_error=False: [
+        lambda _space_id, *, raise_on_error=False, search_filter=None: [
             _skill("skill-1", "one"),
             _skill("skill-2", "two"),
         ],
@@ -168,7 +168,7 @@ def test_load_skills_from_cloud_applies_space_policy(
     monkeypatch.setattr(
         utils,
         "_load_skills_from_space_id",
-        lambda space_id, *, raise_on_error=False: {
+        lambda space_id, *, raise_on_error=False, search_filter=None: {
             "ss-one": [
                 Skill(
                     id="skill-1",
@@ -219,7 +219,7 @@ def test_missing_policy_keeps_all_remote_skills(monkeypatch: pytest.MonkeyPatch)
     monkeypatch.setattr(
         utils,
         "_load_skills_from_space_id",
-        lambda _space_id, *, raise_on_error=False: [
+        lambda _space_id, *, raise_on_error=False, search_filter=None: [
             _skill("skill-1", "one"),
             _skill("skill-2", "two"),
         ],
@@ -240,7 +240,9 @@ def test_policy_excludes_remote_skills_without_stable_ids(
     monkeypatch.setattr(
         utils,
         "_load_skills_from_space_id",
-        lambda _space_id, *, raise_on_error=False: [_skill(None, "missing-id")],
+        lambda _space_id, *, raise_on_error=False, search_filter=None: [
+            _skill(None, "missing-id")
+        ],
     )
 
     assert utils.load_skills_from_cloud("ss-test") == []
@@ -269,7 +271,9 @@ def test_registry_get_skill_cannot_bypass_deny_policy(
     monkeypatch.setattr(
         utils,
         "_load_skills_from_space_id",
-        lambda _space_id, *, raise_on_error=False: [_skill("skill-1", "one")],
+        lambda _space_id, *, raise_on_error=False, search_filter=None: [
+            _skill("skill-1", "one")
+        ],
     )
     monkeypatch.setattr(
         registry_module,

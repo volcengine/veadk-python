@@ -13,22 +13,21 @@
 # limitations under the License.
 
 import json
-from pathlib import Path
 import os
-import frontmatter
-from typing import Literal
+from pathlib import Path
+from typing import Any, Callable, Dict, Literal, Optional
 from urllib.parse import urlparse
 
+import frontmatter
 from google.adk.tools import BaseTool, ToolContext
-from typing import Any, Dict, Optional, Callable
 
-from veadk.skills.skill import Skill
 from veadk.skills.policy import (
     SKILL_SPACE_POLICY_ENV,
     SkillSpacePolicyError,
     SkillSpacePolicySet,
     parse_skill_space_policy,
 )
+from veadk.skills.skill import Skill
 from veadk.utils.logger import get_logger
 from veadk.utils.volcengine_sign import ve_request, volcengine_signed_request
 
@@ -142,7 +141,10 @@ def load_skills_from_directory(skills_directory: Path) -> list[Skill]:
 
 
 def load_skills_from_cloud(
-    skill_space_ids: str, *, raise_on_error: bool = False
+    skill_space_ids: str,
+    *,
+    raise_on_error: bool = False,
+    search_filter: dict[str, str] | None = None,
 ) -> list[Skill]:
     skill_space_ids_list = [x.strip() for x in skill_space_ids.split(",") if x.strip()]
     logger.info(f"Load skills from cloud skill sources: {skill_space_ids_list}")
@@ -169,6 +171,7 @@ def load_skills_from_cloud(
             skills.extend(
                 _load_skills_from_space_id(
                     skill_space_id,
+                    search_filter=search_filter,
                     raise_on_error=raise_on_error,
                 )
             )
@@ -345,7 +348,10 @@ def _build_skill_from_skillhub_item(
 
 
 def _load_skills_from_space_id(
-    skill_space_id: str, *, raise_on_error: bool = False
+    skill_space_id: str,
+    *,
+    raise_on_error: bool = False,
+    search_filter: dict[str, str] | None = None,
 ) -> list[Skill]:
     logger.info(f"Load skills from skill space: {skill_space_id}")
 
@@ -359,6 +365,8 @@ def _load_skills_from_space_id(
             "SkillSpaceId": skill_space_id,
             "InnerTags": {"source": "sandbox"},
         }
+        if search_filter is not None:
+            request_body["Filter"] = search_filter
         logger.debug(f"ListSkillsBySpaceId request body: {request_body}")
         scheme = os.getenv("AGENTKIT_TOP_SCHEME", "https").lower()
 
