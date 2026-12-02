@@ -165,12 +165,31 @@ def test_rejects_bad_url(url):
     assert "error" in result
 
 
-def test_blocks_private_address(monkeypatch):
+@pytest.mark.parametrize(
+    "addr",
+    [
+        "127.0.0.1",
+        "100.96.0.96",
+        "100.100.100.200",
+        "fe80::1%eth0",
+        "not-an-ip",
+    ],
+)
+def test_blocks_private_and_non_global_addresses(monkeypatch, addr):
     monkeypatch.setattr(
         "veadk.tools.builtin_tools.web_fetch.socket.getaddrinfo",
-        lambda *args, **kwargs: _addrinfo("127.0.0.1"),
+        lambda *args, **kwargs: _addrinfo(addr),
     )
     result = http_request("http://internal.example.com")
+    assert "error" in result
+
+
+def test_blocks_empty_dns_resolution(monkeypatch):
+    monkeypatch.setattr(
+        "veadk.tools.builtin_tools.web_fetch.socket.getaddrinfo",
+        lambda *args, **kwargs: [],
+    )
+    result = http_request("http://empty.example.com")
     assert "error" in result
 
 
