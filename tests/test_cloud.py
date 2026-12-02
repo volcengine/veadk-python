@@ -1027,13 +1027,21 @@ async def test_cloud():
                     mock_vefaas_service.delete.assert_called_with("app-123")
 
                 # Test CloudApp message_send functionality
-                mock_response = Mock()
-                mock_message = Mock()
-                mock_response.root.result = mock_message
+                from a2a.types import Message, Part, Role, StreamResponse
+
+                mock_message = Message(
+                    message_id="m-1",
+                    role=Role.ROLE_AGENT,
+                    parts=[Part(text="pong-from-mock")],
+                )
+                mock_stream_response = StreamResponse(message=mock_message)
+
+                async def _stream(*args, **kwargs):
+                    yield mock_stream_response
 
                 with patch.object(cloud_app, "_get_a2a_client") as mock_get_client:
                     mock_client = AsyncMock()
-                    mock_client.send_message = AsyncMock(return_value=mock_response)
+                    mock_client.send_message = _stream
                     mock_get_client.return_value = mock_client
 
                     # Test message sending to cloud agent
@@ -1044,8 +1052,9 @@ async def test_cloud():
                     )
 
                     # Verify message sending result
-                    assert result == mock_message
-                    mock_client.send_message.assert_called_once()
+                    assert result is not None
+                    assert result.parts[0].root.text == "pong-from-mock"
+                    assert result.parts[0].text == "pong-from-mock"
 
                 # Test CloudApp delete_self functionality
                 with patch("builtins.input", return_value="y"):

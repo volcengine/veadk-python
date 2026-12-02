@@ -14,6 +14,7 @@
 
 import requests
 from a2a.types import AgentCard
+from a2a.server.request_handlers.response_helpers import agent_card_to_dict
 
 
 class A2AHubClient:
@@ -55,7 +56,7 @@ class A2AHubClient:
             json={
                 "group_id": group_id,
                 "agent_id": agent_id,
-                "agent_card": agent_card.model_dump(),
+                "agent_card": agent_card_to_dict(agent_card),
             },
         )
 

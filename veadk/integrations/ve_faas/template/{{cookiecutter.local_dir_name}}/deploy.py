@@ -15,7 +15,6 @@
 import asyncio
 from pathlib import Path
 
-from a2a.types import TextPart
 from fastmcp.client import Client
 
 from veadk.cloud.cloud_agent_engine import CloudAgentEngine
@@ -38,14 +37,9 @@ async def _send_msg_with_a2a(cloud_app: CloudApp, message: str) -> None:
 
     print(f"Message ID: {get_message_id(response_message)}")
 
-    if isinstance(response_message.parts[0].root, TextPart):
-        print(
-            f"Response from {cloud_app.vefaas_endpoint}: {response_message.parts[0].root.text}"
-        )
-    else:
-        print(
-            f"Response from {cloud_app.vefaas_endpoint}: {response_message.parts[0].root}"
-        )
+    print(
+        f"Response from {cloud_app.vefaas_endpoint}: {response_message.parts[0].text}"
+    )
 
 
 async def _send_msg_with_mcp(cloud_app: CloudApp, message: str) -> None:

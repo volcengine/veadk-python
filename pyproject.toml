@@ -18,7 +18,7 @@ authors = [
 dependencies = [
     "async-timeout>=5,<6; python_version < '3.11'", # asyncio.timeout backport
     "pydantic-settings==2.10.1", # Config management
-    "a2a-sdk>=0.3.7,<1.0.0", # For Google Agent2Agent protocol
+    "a2a-sdk[http-server]>=1.4.0,<1.5.0", # For Google Agent2Agent protocol
     "deprecated==1.2.18",
     "google-adk>=2.7.0,<2.15.0", # For basic agent architecture
     # litellm and sqlalchemy are required by code paths veadk always uses
@@ -55,7 +55,7 @@ dependencies = [
     "python-docx>=1.1.0,<2", # Read and write Word documents in document_parse/doc_generate
     "openpyxl>=3.1.0,<4", # Read and write Excel workbooks in document_parse/doc_generate
     "vikingdb-python-sdk>=0.1.32", # For Viking DB
-    "agentkit-sdk-python>=0.8.5",
+    "agentkit-sdk-python>=0.9.3",
     "websockets>=15,<16", # Stream temporary AgentKit Sandbox conversations
     "openviking-sdk>=0.1.9",
     "python-frontmatter==1.1.0",
@@ -136,7 +136,7 @@ harness = [
     "headroom",
 ]
 harness-sidecar = [
-    "agentkit-sdk-python>=0.8.5",
+    "agentkit-sdk-python>=0.9.3",
 ]
 cli = []
 sandbox = [

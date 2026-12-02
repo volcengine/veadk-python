@@ -12,11 +12,11 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
-import json
 import functools
 from typing import AsyncGenerator, Literal, Optional
 
 from a2a.client.base_client import BaseClient
+from a2a.client.card_resolver import parse_agent_card
 import httpx
 import requests
 from a2a.types import AgentCard
@@ -36,9 +36,27 @@ AGENT_CARD_WELL_KNOWN_PATH = "/.well-known/agent-card.json"
 
 
 def _convert_agent_card_dict_to_obj(agent_card_dict: dict) -> AgentCard:
-    agent_card_json_str = json.dumps(agent_card_dict, ensure_ascii=False, indent=2)
-    agent_card_object = AgentCard.model_validate_json(str(agent_card_json_str))
-    return agent_card_object
+    return parse_agent_card(agent_card_dict)
+
+
+def _rewrite_interface_urls(card: AgentCard, effective_url: str) -> AgentCard:
+    """Point every HTTP interface at the caller's origin.
+
+    ``parse_agent_card`` ignores the legacy top-level ``url`` as soon as the
+    card contains ``supportedInterfaces``.  A gateway or port-forward would
+    otherwise send the client back to the address registered inside the card,
+    so preserve each interface path but replace scheme/host/port with the URL
+    the caller actually provided.
+    """
+    base = httpx.URL(effective_url)
+    for interface in card.supported_interfaces:
+        if not interface.url:
+            continue
+        target = httpx.URL(interface.url)
+        if target.scheme not in ("http", "https"):
+            continue
+        interface.url = str(base.copy_with(path=target.path or "/", fragment=None))
+    return card
 
 
 class RemoteVeAgent(RemoteA2aAgent):
@@ -173,10 +191,8 @@ class RemoteVeAgent(RemoteA2aAgent):
             headers=req_headers,
             params=req_params,
         ).json()
-        # replace agent_card_url with actual host
-        agent_card_dict["url"] = effective_url
-
         agent_card_object = _convert_agent_card_dict_to_obj(agent_card_dict)
+        agent_card_object = _rewrite_interface_urls(agent_card_object, effective_url)
 
         logger.debug(f"Agent card of {name}: {agent_card_object}")
 

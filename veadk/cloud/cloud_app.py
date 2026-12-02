@@ -15,18 +15,129 @@
 import json
 import os
 import time
-from typing import Any
+from dataclasses import dataclass, field
+from typing import Any, AsyncIterator
 from uuid import uuid4
 
 import httpx
-from a2a.client import A2ACardResolver, A2AClient
-from a2a.types import AgentCard, Message, MessageSendParams, SendMessageRequest
+from a2a.client import A2ACardResolver, ClientCallContext, ClientConfig, ClientFactory
+from a2a.types import (
+    AgentCard,
+    AgentCapabilities,
+    AgentInterface,
+    Message,
+    Part,
+    Role,
+    SendMessageRequest,
+    StreamResponse,
+)
+from google.protobuf.json_format import MessageToDict
 
 from veadk.config import getenv
 from veadk.utils.logger import get_logger
 from veadk.integrations.ve_faas.ve_faas import VeFaaS
 
 logger = get_logger(__name__)
+
+
+@dataclass
+class CloudPart:
+    """Lightweight A2A text part that keeps the historical ``.root`` access."""
+
+    text: str = ""
+    raw: bytes = b""
+    url: str = ""
+    metadata: dict[str, Any] | None = None
+    filename: str = ""
+    media_type: str = ""
+
+    @property
+    def root(self) -> "CloudPart":
+        return self
+
+    def __str__(self) -> str:
+        return self.text
+
+
+@dataclass
+class CloudMessage:
+    """VeADK-owned response wrapper for :meth:`CloudApp.message_send`.
+
+    a2a-sdk 1.x exposes a flat Protobuf ``Part`` and no Pydantic ``.root``.
+    The official tutorial and the FaaS template use ``parts[0].root.text``,
+    so this wrapper exposes both the historical and the new access style:
+    ``parts[0].root.text`` and ``parts[0].text``.
+    """
+
+    message_id: str = ""
+    role: str = "agent"
+    parts: list[CloudPart] = field(default_factory=list)
+    context_id: str = ""
+    task_id: str = ""
+    metadata: dict[str, Any] | None = None
+    reference_task_ids: list[str] = field(default_factory=list)
+
+    @property
+    def messageId(self) -> str:
+        return self.message_id
+
+    @property
+    def text(self) -> str:
+        return "".join(part.text for part in self.parts)
+
+    def __str__(self) -> str:
+        return self.text
+
+    @classmethod
+    def from_message(cls, message: Message) -> "CloudMessage":
+        return cls(
+            message_id=message.message_id,
+            role="agent" if message.role == Role.ROLE_AGENT else "user",
+            parts=[
+                CloudPart(
+                    text=part.text,
+                    raw=part.raw,
+                    url=part.url,
+                    metadata=(
+                        MessageToDict(part.metadata)
+                        if part.HasField("metadata")
+                        else None
+                    ),
+                    filename=part.filename,
+                    media_type=part.media_type,
+                )
+                for part in message.parts
+            ],
+            context_id=message.context_id,
+            task_id=message.task_id,
+            metadata=(
+                MessageToDict(message.metadata)
+                if message.HasField("metadata")
+                else None
+            ),
+            reference_task_ids=list(message.reference_task_ids),
+        )
+
+    @classmethod
+    async def from_stream(
+        cls, stream: AsyncIterator[StreamResponse]
+    ) -> "CloudMessage | None":
+        """Reduce a non-streaming ``StreamResponse`` to the historical shape.
+
+        ``message_send`` has always used non-streaming ``message/send``: a
+        ``Message`` is returned directly, while a ``Task`` is reduced to the
+        last agent message in its history (or ``None`` when there is none).
+        """
+        async for chunk in stream:
+            if chunk.HasField("message"):
+                return cls.from_message(chunk.message)
+            if chunk.HasField("task"):
+                task = chunk.task
+                agent_messages = [
+                    msg for msg in reversed(task.history) if msg.role == Role.ROLE_AGENT
+                ]
+                return cls.from_message(agent_messages[0]) if agent_messages else None
+        return None
 
 
 class CloudApp:
@@ -224,38 +335,49 @@ class CloudApp:
         )
         return vefaas_application_id
 
-    async def _get_a2a_client(self) -> A2AClient:
+    async def _get_a2a_client(self):
         """Constructs an A2A client configured for this cloud app.
 
-        If use_agent_card, resolves agent card and uses its URL; otherwise uses direct endpoint.
-
-        Args:
-            self: The CloudApp instance.
+        If use_agent_card, resolves the agent card and lets the SDK select the
+        matching interface; otherwise constructs a minimal v0.3-only card and
+        sends ``message/send`` directly to the configured endpoint.  The
+        default mode deliberately does not fetch the card: that was the
+        pre-1.4 behavior and avoids an extra network round-trip.
 
         Returns:
-            A2AClient: Ready-to-use A2A client.
+            A ready-to-use a2a client.
 
         Note:
-            Manages httpx_client context.
-            For card mode, fetches from base_url/ (public card).
+            The shared ``httpx_client`` is passed through ``ClientConfig``;
+            the SDK marks it shared and never closes it.  Callers close it via
+            :meth:`aclose` or ``async with``.
         """
         if self.use_agent_card:
-            async with self.httpx_client as httpx_client:
-                resolver = A2ACardResolver(
-                    httpx_client=httpx_client, base_url=self.vefaas_endpoint
-                )
-
-                final_agent_card_to_use: AgentCard | None = None
-                _public_card = (
-                    await resolver.get_agent_card()
-                )  # Fetches from default public path
-                final_agent_card_to_use = _public_card
-
-                return A2AClient(
-                    httpx_client=self.httpx_client, agent_card=final_agent_card_to_use
-                )
+            resolver = A2ACardResolver(
+                httpx_client=self.httpx_client, base_url=self.vefaas_endpoint
+            )
+            card = await resolver.get_agent_card()
         else:
-            return A2AClient(httpx_client=self.httpx_client, url=self.vefaas_endpoint)
+            card = AgentCard(
+                name="cloud_app",
+                description="CloudApp default endpoint",
+                version="1.0.0",
+                supported_interfaces=[
+                    AgentInterface(
+                        url=self.vefaas_endpoint,
+                        protocol_binding="JSONRPC",
+                        protocol_version="0.3",
+                    )
+                ],
+                capabilities=AgentCapabilities(),
+                default_input_modes=["text"],
+                default_output_modes=["text"],
+                skills=[],
+            )
+
+        return ClientFactory(
+            ClientConfig(httpx_client=self.httpx_client, streaming=False)
+        ).create(card)
 
     def update_self(
         self,
@@ -374,10 +496,12 @@ class CloudApp:
 
     async def message_send(
         self, message: str, session_id: str, user_id: str, timeout: float = 600.0
-    ) -> Message | None:
+    ) -> CloudMessage | None:
         """Sends a user message to the cloud agent and retrieves the response.
 
-        Constructs A2A SendMessageRequest and executes via client.
+        The public signature is unchanged.  The return value is a VeADK-owned
+        ``CloudMessage`` wrapper that supports both the historical
+        ``parts[0].root.text`` and the a2a 1.x ``parts[0].text`` access.
 
         Args:
             message (str): Text content of the user message.
@@ -386,102 +510,75 @@ class CloudApp:
             timeout (float): Maximum wait time in seconds. Defaults to 600.0.
 
         Returns:
-            Message | None: Assistant response message or None if error occurs.
-
-        Raises:
-            Exception: Communication or processing errors; error is printed.
+            CloudMessage | None: Assistant response message or None if an
+            error occurs.
 
         Note:
-            Uses UUID for message and request IDs.
-            Payload includes role 'user' and text part.
-            Debug logs the full response.
-            Ignores type checks for result as it may not be Task.
+            Uses a non-streaming ``message/send``.  A ``Task`` response is
+            reduced to the last agent message in its history, matching the
+            pre-1.4 behavior.
 
         Examples:
             ```python
             response = await app.message_send("What is AI?", "chat-1", "user-1", timeout=300)
-            print(response.content)
+            print(response.parts[0].root.text)
             ```
         """
-        a2a_client = await self._get_a2a_client()
+        try:
+            a2a_client = await self._get_a2a_client()
+            message_send_request = SendMessageRequest(
+                message=Message(
+                    message_id=uuid4().hex,
+                    role=Role.ROLE_USER,
+                    parts=[Part(text=message)],
+                ),
+                metadata={"user_id": user_id, "session_id": session_id},
+            )
 
-        async with self.httpx_client:
-            send_message_payload: dict[str, Any] = {
-                "message": {
-                    "role": "user",
-                    "parts": [{"type": "text", "text": message}],
-                    "messageId": uuid4().hex,
-                },
-                "metadata": {
-                    "user_id": user_id,
-                    "session_id": session_id,
-                },
-            }
-            try:
-                message_send_request = SendMessageRequest(
-                    id=uuid4().hex,
-                    params=MessageSendParams(**send_message_payload),
-                )
-
-                res = await a2a_client.send_message(
+            result = await CloudMessage.from_stream(
+                a2a_client.send_message(
                     message_send_request,
-                    http_kwargs={"timeout": httpx.Timeout(timeout)},
+                    context=ClientCallContext(timeout=timeout),
                 )
+            )
 
-                logger.debug(
-                    f"Message sent to cloud app {self.vefaas_application_name} with response: {res}"
-                )
+            logger.debug(
+                f"Message sent to cloud app {self.vefaas_application_name} "
+                f"with response: {result}"
+            )
+            return result
+        except Exception as e:
+            logger.error(f"Failed to send message to cloud app. Error: {e}")
+            return None
 
-                # we ignore type checking here, because the response
-                # from CloudApp will not be `Task` type
-                result = res.root.result  # type: ignore
-                try:
-                    from a2a.types import Task
-                except ImportError:
-                    return result
+    async def aclose(self) -> None:
+        """Close the shared HTTP client if it is still open."""
+        if not self.httpx_client.is_closed:
+            await self.httpx_client.aclose()
 
-                if isinstance(result, Task):
-                    if result.history:  # type: ignore
-                        return next(
-                            (
-                                msg
-                                for msg in reversed(result.history)  # type: ignore
-                                if msg.role == "agent"
-                            ),
-                            None,
-                        )
-                    else:
-                        return None
-                else:
-                    return result
-            except Exception as e:
-                logger.error(f"Failed to send message to cloud app. Error: {e}")
-                return None
+    async def close(self) -> None:
+        """Alias of :meth:`aclose` for callers that use ``close()``."""
+        await self.aclose()
+
+    async def __aenter__(self) -> "CloudApp":
+        return self
+
+    async def __aexit__(self, exc_type, exc, tb) -> None:
+        await self.aclose()
 
 
-def get_message_id(message: Message):
-    """Extracts the unique ID from an A2A Message object.
+def get_message_id(message: Message | CloudMessage):
+    """Extracts the unique ID from an A2A message or CloudMessage.
 
-    Checks for both legacy 'messageId' and current 'message_id' attributes.
+    Checks for both the legacy 'messageId' and the current 'message_id'.
 
     Args:
-        message (Message): The A2A message instance.
+        message: The A2A message or CloudMessage instance.
 
     Returns:
         str: The message identifier.
-
-    Note:
-        Ensures compatibility with a2a-python versions before and after 0.3.0.
-        Prefers 'message_id' if available, falls back to 'messageId'.
-
-    Examples:
-        ```python
-        mid = get_message_id(response_message)
-        print(mid)
-        ```
     """
     if getattr(message, "messageId", None):
-        # Compatible with the messageId of the old a2a-python version (<0.3.0) in cloud app
+        # Compatible with the messageId of the old a2a-python version (<0.3.0)
         return message.messageId  # type: ignore
-    else:
-        return message.message_id
+    return message.message_id

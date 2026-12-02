@@ -309,13 +309,14 @@ async def test_discovery_cache_is_user_scoped():
 @pytest.mark.parametrize("streaming", [True, False])
 async def test_skill_a2a_preserves_tool_parts_and_context(streaming):
     from google.adk.a2a.converters.part_converter import convert_genai_part_to_a2a_part
+    from a2a.compat.v0_3.conversions import to_compat_part
 
     release = asyncio.Event()
     contexts = []
     methods = []
 
     def wire(part):
-        return convert_genai_part_to_a2a_part(part).model_dump(
+        return to_compat_part(convert_genai_part_to_a2a_part(part)).model_dump(
             mode="json", by_alias=True, exclude_none=True
         )
 
@@ -549,17 +550,23 @@ async def test_skill_against_native_adk_a2a_server(streaming):
     with socket.socket() as sock:
         sock.bind(("127.0.0.1", 0))
         port = sock.getsockname()[1]
-    from a2a.types import AgentCard, AgentCapabilities
+    from a2a.types import AgentCard, AgentCapabilities, AgentInterface
 
     card = AgentCard(
         name="native_skill",
         description="fixture",
         version="1",
-        url=f"http://127.0.0.1:{port}/",
         capabilities=AgentCapabilities(streaming=streaming),
         default_input_modes=["text/plain"],
         default_output_modes=["text/plain"],
         skills=[],
+        supported_interfaces=[
+            AgentInterface(
+                url=f"http://127.0.0.1:{port}/",
+                protocol_binding="JSONRPC",
+                protocol_version="1.0",
+            )
+        ],
     )
     application = to_a2a(remote, host="127.0.0.1", port=port, agent_card=card)
     server = uvicorn.Server(

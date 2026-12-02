@@ -12,15 +12,50 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
-from a2a.types import AgentCapabilities, AgentCard, AgentProvider, AgentSkill
+from a2a.types import (
+    AgentCapabilities,
+    AgentCard,
+    AgentInterface,
+    AgentProvider,
+    AgentSkill,
+)
 
 from veadk import Agent
+from veadk.utils.logger import get_logger
 from veadk.version import VERSION
+
+logger = get_logger(__name__)
+
+
+def _normalize_public_url(url: str) -> str:
+    """Return a URL suitable for ``AgentInterface.url``.
+
+    ``0.0.0.0`` is a bind address, not a public URL.  Existing callers may
+    still pass it (the FaaS template used to), so keep the process alive and
+    only warn; the deployment flow is responsible for injecting a real public
+    URL via ``VEADK_A2A_PUBLIC_URL``.
+    """
+    normalized = (url or "").strip().rstrip("/")
+    if not normalized:
+        return ""
+    if normalized.startswith("0.0.0.0"):
+        logger.warning(
+            "AgentCard URL %r is a bind address, not a public URL. "
+            "A2A clients will not be able to reach the agent; configure "
+            "VEADK_A2A_PUBLIC_URL or pass a public URL.",
+            normalized,
+        )
+    return normalized
 
 
 def get_agent_card(
-    agent: Agent, url: str, version: str = VERSION, provider: str = "veadk"
+    agent: Agent,
+    url: str,
+    version: str = VERSION,
+    provider: str = "veadk",
+    compat_v0_3: bool = True,
 ) -> AgentCard:
+    public_url = _normalize_public_url(url)
     agent_provider = AgentProvider(organization=provider, url="")
     agent_capabilities = AgentCapabilities()
     agent_skills = [
@@ -31,15 +66,34 @@ def get_agent_card(
             tags=["chat", "talk"],
         )
     ]
+    supported_interfaces = []
+    if compat_v0_3:
+        # Keep the legacy interface first: clients that do not implement the
+        # SDK's version preference (including hand-written v0.3 clients) read
+        # the first entry.  The SDK client itself always prefers 1.0.
+        supported_interfaces.append(
+            AgentInterface(
+                url=public_url,
+                protocol_binding="JSONRPC",
+                protocol_version="0.3",
+            )
+        )
+    supported_interfaces.append(
+        AgentInterface(
+            url=public_url,
+            protocol_binding="JSONRPC",
+            protocol_version="1.0",
+        )
+    )
     agent_card = AgentCard(
         capabilities=agent_capabilities,
         description=agent.description,
         name=agent.name,
-        defaultInputModes=["text"],
-        defaultOutputModes=["text"],
+        default_input_modes=["text"],
+        default_output_modes=["text"],
         provider=agent_provider,
         skills=agent_skills,
-        url=url,
+        supported_interfaces=supported_interfaces,
         version=version,
     )
     return agent_card

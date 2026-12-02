@@ -12,20 +12,72 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
-from a2a.server.apps.jsonrpc.fastapi_app import A2AFastAPIApplication
-from a2a.server.request_handlers.default_request_handler import DefaultRequestHandler
-from a2a.server.tasks.inmemory_task_store import InMemoryTaskStore
+import os
+from dataclasses import dataclass
+
+from a2a.server.request_handlers import DefaultRequestHandler
+from a2a.server.routes import (
+    add_a2a_routes_to_fastapi,
+    create_agent_card_routes,
+    create_jsonrpc_routes,
+)
+from a2a.server.tasks import InMemoryTaskStore
 from fastapi import FastAPI
 
 from veadk import Agent
 from veadk.a2a.agent_card import get_agent_card
 from veadk.runner import Runner
 from veadk.memory.short_term_memory import ShortTermMemory
+from veadk.utils.logger import get_logger
 
 from google.adk.a2a.executor.a2a_agent_executor import A2aAgentExecutor
 from google.adk.auth.credential_service.base_credential_service import (
     BaseCredentialService,
 )
+
+logger = get_logger(__name__)
+
+
+@dataclass
+class A2AServerConfig:
+    """Configuration for the veadk A2A server.
+
+    ``compat_v0_3`` keeps the legacy JSON-RPC methods and the historical
+    ``/.well-known/agent.json`` card path enabled.  ``docs_enabled`` registers
+    the A2A routes through ``add_a2a_routes_to_fastapi`` so they appear in the
+    generated OpenAPI schema; it is opt-in and does not change runtime RPC
+    behavior.
+    """
+
+    compat_v0_3: bool = True
+    docs_enabled: bool = False
+
+
+def _resolve_public_url(server_url: str) -> str:
+    """Resolve the public URL advertised in the AgentCard.
+
+    The FaaS template historically passed ``0.0.0.0`` (a bind address).  Keep
+    that process alive: prefer the deployment-injected
+    ``VEADK_A2A_PUBLIC_URL``, then the existing MPA/CLI convention
+    ``A2A_PUBLIC_URL``, and only warn when neither is available.
+    """
+    candidates = (
+        server_url,
+        os.getenv("VEADK_A2A_PUBLIC_URL", ""),
+        os.getenv("A2A_PUBLIC_URL", ""),
+    )
+    for candidate in candidates:
+        normalized = (candidate or "").strip().rstrip("/")
+        if normalized and not normalized.startswith("0.0.0.0"):
+            return normalized
+
+    logger.warning(
+        "A2A public URL is empty or 0.0.0.0; AgentCard clients will not be "
+        "able to reach the agent. Set VEADK_A2A_PUBLIC_URL or pass a public "
+        "URL. Falling back to %r.",
+        server_url,
+    )
+    return (server_url or "").rstrip("/")
 
 
 class VeA2AServer:
@@ -36,8 +88,14 @@ class VeA2AServer:
         app_name: str,
         short_term_memory: ShortTermMemory,
         credential_service: BaseCredentialService | None = None,
+        config: A2AServerConfig | None = None,
     ):
-        self.agent_card = get_agent_card(agent, url)
+        self.config = config or A2AServerConfig()
+        self.agent_card = get_agent_card(
+            agent,
+            _resolve_public_url(url),
+            compat_v0_3=self.config.compat_v0_3,
+        )
 
         self.agent_executor = A2aAgentExecutor(
             runner=Runner(
@@ -51,17 +109,38 @@ class VeA2AServer:
         self.task_store = InMemoryTaskStore()
 
         self.request_handler = DefaultRequestHandler(
-            agent_executor=self.agent_executor, task_store=self.task_store
+            agent_executor=self.agent_executor,
+            task_store=self.task_store,
+            agent_card=self.agent_card,
         )
 
     def build(self) -> FastAPI:
-        app_application = A2AFastAPIApplication(
-            agent_card=self.agent_card,
-            http_handler=self.request_handler,
+        card_routes = [*create_agent_card_routes(self.agent_card)]
+        if self.config.compat_v0_3:
+            # a2a-sdk 0.3.x served both paths; keep the historical one so
+            # existing discovery code keeps working after the upgrade.
+            card_routes.extend(
+                create_agent_card_routes(
+                    self.agent_card,
+                    card_url="/.well-known/agent.json",
+                )
+            )
+        rpc_routes = create_jsonrpc_routes(
+            self.request_handler,
+            rpc_url="/",
+            enable_v0_3_compat=self.config.compat_v0_3,
         )
-        app = app_application.build()  # build routes
 
-        return app
+        if self.config.docs_enabled:
+            app = FastAPI()
+            add_a2a_routes_to_fastapi(
+                app,
+                agent_card_routes=card_routes,
+                jsonrpc_routes=rpc_routes,
+            )
+            return app
+
+        return FastAPI(routes=[*card_routes, *rpc_routes])
 
 
 def init_app(
@@ -70,6 +149,7 @@ def init_app(
     agent: Agent,
     short_term_memory: ShortTermMemory,
     credential_service: BaseCredentialService | None = None,
+    config: A2AServerConfig | None = None,
 ) -> FastAPI:
     """Init the fastapi application in terms of VeADK agent.
 
@@ -78,6 +158,9 @@ def init_app(
         app_name: str, the name of the app
         agent: Agent, the agent of the app
         short_term_memory: ShortTermMemory, the short term memory of the app
+        credential_service: optional credential service used by the runner
+        config: optional server configuration; defaults to dual-stack v0.3 +
+            v1.0 with the legacy card path enabled
 
     Returns:
         FastAPI, the fastapi app
@@ -85,9 +168,10 @@ def init_app(
 
     server = VeA2AServer(
         agent=agent,
-        url=server_url,
+        url=_resolve_public_url(server_url),
         app_name=app_name,
         short_term_memory=short_term_memory,
         credential_service=credential_service,
+        config=config,
     )
     return server.build()
