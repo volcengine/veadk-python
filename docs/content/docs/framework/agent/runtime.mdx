@@ -422,6 +422,8 @@ runtime 通过进程的 OpenTelemetry MeterProvider 上报以下指标；未配�
 | `veadk.codex.turn.startup` | Histogram | s | `transport` | 从调用开始到 Codex 回合开始的耗时。 |
 | `veadk.codex.turn.tokens` | Counter | token | `transport`；`kind`：`input`/`output`/`cached_input`/`reasoning_output` | 回合 token 用量。 |
 
+Pi 和 Codex 将内联 MP4、MOV、WebM 和动态 GIF 转为按顺序排列的图像输入，最多取八帧，包含首尾帧。该方式用于理解画面，不转录音轨。静态图片沿用原有传递方式，Codex 也会保留 MCP 工具返回的图片类型。
+
 ## 支持矩阵
 
 `runtime="codex"`、`runtime="piagent"` 和 `runtime="dsh"` 会替换整个 ADK LLM 流程，因此 `Agent` 上相当一部分配置不会生效。VeADK 会在智能体构造时以及每次调用前检查这些配置：**产生错误结果的配置直接报错（`ValueError`）**，**只是被忽略的配置记录一次警告**。

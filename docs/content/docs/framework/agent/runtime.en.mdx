@@ -454,6 +454,8 @@ The runtime emits the following metrics through the process's OpenTelemetry Mete
 | `veadk.codex.turn.startup` | Histogram | s | `transport` | Time from invocation start to the Codex turn starting. |
 | `veadk.codex.turn.tokens` | Counter | token | `transport`; `kind`: `input`/`output`/`cached_input`/`reasoning_output` | Token usage of turns. |
 
+Pi and Codex pass inline MP4, MOV, WebM, and animated GIF inputs to vision models as an ordered sample of up to eight frames, including the first and last. This represents visual content only. Audio tracks are not transcribed. Single-frame images keep their original input path. Codex also preserves images returned by MCP tools as image content.
+
 ## Support matrix
 
 `runtime="codex"`, `runtime="piagent"`, and `runtime="dsh"` replace the whole ADK LLM flow, so a substantial part of the `Agent` configuration surface has no effect. VeADK checks for this at construction time and again before every invocation: **configuration that produces a wrong result raises `ValueError`**, and **configuration that is merely ignored logs a warning once**.

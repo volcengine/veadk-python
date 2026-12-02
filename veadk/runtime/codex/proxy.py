@@ -49,6 +49,7 @@ import uvicorn
 from fastapi import FastAPI, Request
 from fastapi.responses import JSONResponse, StreamingResponse
 from litellm import exceptions as litellm_exceptions
+from mcp.types import CallToolResult, ImageContent, TextContent
 
 from veadk.runtime.codex.execution_control import (
     CodexToolIterationLimitError,
@@ -1089,7 +1090,7 @@ class ResponsesShim:
 
                 async def _execute(
                     fc: dict[str, Any],
-                ) -> tuple[dict[str, Any], str, bool]:
+                ) -> tuple[dict[str, Any], str | CallToolResult, bool]:
                     cid = fc.get("call_id") or fc.get("id")
                     try:
                         args = json.loads(fc.get("arguments") or "{}")
@@ -1158,7 +1159,7 @@ class ResponsesShim:
                         ),
                         template=_with_total_usage(resp, usage_acc),
                     )
-                executed: list[tuple[dict[str, Any], str, bool]] = [
+                executed: list[tuple[dict[str, Any], str | CallToolResult, bool]] = [
                     r for r in settled if not isinstance(r, BaseException)
                 ]
                 pairs: list[dict[str, Any]] = []
@@ -1180,7 +1181,7 @@ class ResponsesShim:
                         {
                             "type": "function_call_output",
                             "call_id": cid,
-                            "output": out,
+                            "output": _responses_tool_output(out),
                         }
                     )
                 conv.extend(pairs)
@@ -1740,7 +1741,40 @@ def _to_dict(obj: Any) -> dict[str, Any]:
     return dict(obj)
 
 
-def _is_transfer_output(value: str) -> bool:
+def _responses_tool_output(value: str | CallToolResult) -> str | list[dict[str, str]]:
+    if isinstance(value, str):
+        return value
+    parts = []
+    for block in value.content:
+        if isinstance(block, ImageContent):
+            parts.append(
+                {
+                    "type": "input_image",
+                    "image_url": f"data:{block.mimeType};base64,{block.data}",
+                }
+            )
+        elif isinstance(block, TextContent):
+            parts.append({"type": "input_text", "text": block.text})
+        else:
+            parts.append(
+                {
+                    "type": "input_text",
+                    "text": block.model_dump_json(by_alias=True, exclude_none=True),
+                }
+            )
+    if value.structuredContent is not None or value.isError:
+        metadata = value.model_dump(
+            mode="json", by_alias=True, exclude={"content"}, exclude_none=True
+        )
+        parts.append(
+            {"type": "input_text", "text": json.dumps(metadata, ensure_ascii=False)}
+        )
+    return parts
+
+
+def _is_transfer_output(value: str | CallToolResult) -> bool:
+    if not isinstance(value, str):
+        return False
     try:
         payload = json.loads(value)
     except (TypeError, json.JSONDecodeError):

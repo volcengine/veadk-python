@@ -40,6 +40,7 @@ from collections import OrderedDict
 
 import httpx
 import pytest
+from mcp.types import CallToolResult, ImageContent
 
 from veadk.runtime.codex import proxy as proxy_module
 from veadk.runtime.codex.proxy import ResponsesShim
@@ -133,8 +134,23 @@ def _sse_frames(body: str) -> list[tuple[str, dict]]:
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("tool_result", "expected_output"),
+    [
+        (json.dumps({"ok": True}), json.dumps({"ok": True})),
+        (
+            CallToolResult(
+                content=[ImageContent(type="image", mimeType="image/png", data="aQ==")]
+            ),
+            [{"type": "input_image", "image_url": "data:image/png;base64,aQ=="}],
+        ),
+    ],
+    ids=["text", "mcp-image"],
+)
 async def test_two_requests_under_one_token_replay_the_tool_transcript(
     monkeypatch,
+    tool_result,
+    expected_output,
 ) -> None:
     """The blocker: the second request must carry round one's tool pair.
 
@@ -151,7 +167,7 @@ async def test_two_requests_under_one_token_replay_the_tool_transcript(
 
     async def executor(args, call_id):
         executed.append(call_id)
-        return json.dumps({"ok": True})
+        return tool_result
 
     token = shim.register_turn(
         [{"type": "function", "name": "record", "parameters": {}}],
@@ -220,6 +236,14 @@ async def test_two_requests_under_one_token_replay_the_tool_transcript(
     ]
     assert kinds.count(("function_call", "call-1")) == 1, seen[-1]
     assert kinds.count(("function_call_output", "call-1")) == 1, seen[-1]
+    for model_input in (seen[1], seen[-1]):
+        result = next(
+            item
+            for item in model_input
+            if item.get("type") == "function_call_output"
+            and item.get("call_id") == "call-1"
+        )
+        assert result["output"] == expected_output
     # Order matters to the chat bridge: each call must be immediately followed
     # by its own result, or litellm emits an `assistant(tool_calls)` with no
     # matching `tool` message and the backend rejects the request.

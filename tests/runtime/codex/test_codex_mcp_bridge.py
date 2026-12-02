@@ -1012,3 +1012,19 @@ async def test_real_codex_calls_adk_executor_through_bridge() -> None:
     text = json.dumps(outputs[0].get("output"))
     assert "shipped" in text and "A-42" in text
     assert "approval" not in text.lower()
+
+
+@pytest.mark.asyncio
+async def test_tool_image_remains_an_mcp_image(bridge: McpBridge):
+    from mcp.types import CallToolResult, ImageContent
+
+    async def image_result(_args, _call_id):
+        return CallToolResult(
+            content=[ImageContent(type="image", mimeType="image/png", data="aQ==")]
+        )
+
+    token = bridge.register_turn([_spec("panel")], {"panel": image_result})
+    async with _session(bridge.url, token) as session:
+        result = await session.call_tool("panel", {"text": "read"})
+    assert isinstance(result.content[0], ImageContent)
+    assert result.content[0].data == "aQ=="
