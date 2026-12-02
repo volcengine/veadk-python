@@ -27,8 +27,9 @@ from typing import Any, Iterator
 
 from google.adk.models.llm_request import LlmRequest
 
+from veadk.runtime.media_frames import sampled_frames
 from veadk.runtime.piagent.config import PiAgentModelConfig
-from veadk.runtime.piagent.translate import _system_instruction_text, _user_image
+from veadk.runtime.piagent.translate import _system_instruction_text, _user_visual
 
 
 def build_pi_messages(
@@ -99,13 +100,18 @@ def build_pi_messages(
         for part in content.parts or []:
             if part.text and not part.thought:
                 blocks.append({"type": "text", "text": part.text})
-            elif (blob := _user_image(content, part)) is not None:
-                blocks.append(
+            elif (blob := _user_visual(content, part)) is not None:
+                data = blob.data or b""
+                frames = sampled_frames(data, blob.mime_type or "")
+                blocks.extend(
                     {
                         "type": "image",
-                        "mimeType": blob.mime_type,
-                        "data": base64.b64encode(blob.data or b"").decode("ascii"),
+                        "mimeType": "image/png"
+                        if frames is not None
+                        else blob.mime_type,
+                        "data": base64.b64encode(frame).decode("ascii"),
                     }
+                    for frame in (frames if frames is not None else [data])
                 )
             elif call := part.function_call:
                 while not call.id and f"veadk-call-{call_number}" in used_ids:

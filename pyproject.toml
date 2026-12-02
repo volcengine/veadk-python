@@ -50,6 +50,7 @@ dependencies = [
     "aiomysql==0.3.2", # For async MySQL database (short term memory)
     "filetype==1.2.0",
     "pypdfium2>=4.30.0", # Frontend PDF attachments are rendered as page images
+    "av>=14,<17", # Decode inline video for image-only agent runtimes
     "pillow>=10.0.0", # Encode rendered PDF pages as PNG
     "qrcode>=8,<9", # Render Feishu app-registration links for Studio setup and the qrcode_generate tool
     "python-docx>=1.1.0,<2", # Read and write Word documents in document_parse/doc_generate

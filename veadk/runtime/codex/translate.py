@@ -26,6 +26,7 @@ import json
 import mimetypes
 import os
 import shlex
+import tempfile
 from collections.abc import Callable
 from enum import Enum
 from pathlib import Path
@@ -33,6 +34,8 @@ from typing import TYPE_CHECKING, Any
 
 from google.adk.events.event import Event
 from google.genai import types
+
+from veadk.runtime.media_frames import sampled_frames
 
 if TYPE_CHECKING:
     from google.adk.agents.invocation_context import InvocationContext
@@ -225,9 +228,24 @@ def build_content_attachments(content: Any, workspace: str) -> list[dict[str, st
             if isinstance(raw, str):
                 raw = base64.urlsafe_b64decode(raw + "=" * (-len(raw) % 4))
             path.write_bytes(bytes(raw))
+            frames = sampled_frames(bytes(raw), mime)
+            if frames is not None:
+                directory = Path(tempfile.mkdtemp(prefix=".veadk-frames-", dir=root))
+                for number, frame in enumerate(frames, 1):
+                    frame_path = directory / f"frame-{number}.png"
+                    frame_path.write_bytes(frame)
+                    attachments.append(
+                        {
+                            "kind": "local_image",
+                            "name": frame_path.name,
+                            "value": str(frame_path),
+                        }
+                    )
             attachments.append(
                 {
-                    "kind": "local_image" if mime.startswith("image/") else "mention",
+                    "kind": "local_image"
+                    if mime.startswith("image/") and frames is None
+                    else "mention",
                     "name": name,
                     "value": str(path),
                 }

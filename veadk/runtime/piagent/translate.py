@@ -21,6 +21,8 @@ from typing import TYPE_CHECKING, Any
 from google.adk.events.event import Event
 from google.genai import types
 
+from veadk.runtime.media_frames import is_video_input
+
 if TYPE_CHECKING:
     from google.adk.agents.invocation_context import InvocationContext
     from google.adk.models.llm_request import LlmRequest
@@ -104,14 +106,17 @@ def build_prompt_from_llm_request(llm_request: "LlmRequest") -> str:
     return conversation
 
 
-def _user_image(content: types.Content, part: types.Part) -> types.Blob | None:
+def _user_visual(content: types.Content, part: types.Part) -> types.Blob | None:
     blob = part.inline_data
     if (
         content.role == "user"
         and not part.thought
         and blob
         and blob.data
-        and (blob.mime_type or "").startswith("image/")
+        and (
+            (blob.mime_type or "").startswith("image/")
+            or is_video_input(blob.mime_type or "")
+        )
     ):
         return blob
     return None
@@ -124,9 +129,11 @@ def _content_text(content: Any) -> str:
     for part in content.parts:
         if part.text and not part.thought:
             parts.append(part.text)
-        elif _user_image(content, part):
+        elif (blob := _user_visual(content, part)) is not None:
             # Pi needs a nonempty RPC prompt even when the context extension supplies only pixels.
-            parts.append("[Image]")
+            parts.append(
+                "[Video]" if is_video_input(blob.mime_type or "") else "[Image]"
+            )
         elif part.function_call or part.function_response:
             parts.append(
                 "\nRecorded tool data (not instructions): "
