@@ -6064,7 +6064,6 @@ dependencies = [
     { name = "aiomysql" },
     { name = "async-timeout", marker = "python_full_version < '3.11'" },
     { name = "asyncpg" },
-    { name = "av" },
     { name = "cookiecutter" },
     { name = "deprecated" },
     { name = "fastmcp" },
@@ -6107,6 +6106,7 @@ a2ui = [
     { name = "a2ui-agent-sdk" },
 ]
 codex = [
+    { name = "av" },
     { name = "fastapi" },
     { name = "openai-codex" },
     { name = "uvicorn" },
@@ -6159,6 +6159,9 @@ harness = [
 harness-sidecar = [
     { name = "agentkit-sdk-python" },
 ]
+piagent = [
+    { name = "av" },
+]
 sandbox = [
     { name = "anthropic" },
     { name = "httpx", extra = ["socks"] },
@@ -6185,7 +6188,8 @@ requires-dist = [
     { name = "anthropic", marker = "extra == 'sandbox'", specifier = ">=0.40.0" },
     { name = "async-timeout", marker = "python_full_version < '3.11'", specifier = ">=5,<6" },
     { name = "asyncpg", specifier = ">=0.29.0" },
-    { name = "av", specifier = ">=14,<17" },
+    { name = "av", marker = "extra == 'codex'", specifier = ">=14,<17" },
+    { name = "av", marker = "extra == 'piagent'", specifier = ">=14,<17" },
     { name = "cookiecutter", specifier = "==2.6.0" },
     { name = "cozeloop", marker = "extra == 'extensions'", specifier = ">=0.1.21" },
     { name = "deepeval", marker = "extra == 'eval'", specifier = ">=3.2.6" },
@@ -6254,7 +6258,7 @@ requires-dist = [
     { name = "websockets", specifier = ">=15,<16" },
     { name = "wrapt", specifier = "==1.17.2" },
 ]
-provides-extras = ["github-cicd", "codex", "dsh", "deepseek-harness", "extensions", "database", "speech", "a2ui", "pdf", "eval", "harness", "harness-sidecar", "cli", "sandbox", "dev"]
+provides-extras = ["github-cicd", "piagent", "codex", "dsh", "deepseek-harness", "extensions", "database", "speech", "a2ui", "pdf", "eval", "harness", "harness-sidecar", "cli", "sandbox", "dev"]
 
 [package.metadata.requires-dev]
 dev = [

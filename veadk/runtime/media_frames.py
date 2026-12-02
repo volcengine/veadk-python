@@ -62,7 +62,15 @@ def sampled_frames(data: bytes, mime_type: str) -> list[bytes] | None:
     if not is_video_input(mime_type):
         return None
 
-    import av
+    try:
+        import av
+    except ModuleNotFoundError as exc:
+        if exc.name != "av":
+            raise
+        raise ImportError(
+            'Video input requires PyAV. Install "veadk-python[piagent]" '
+            'or "veadk-python[codex]".'
+        ) from exc
 
     def open_video():
         # The input is an in-memory upload. MOV external data references stay disabled.

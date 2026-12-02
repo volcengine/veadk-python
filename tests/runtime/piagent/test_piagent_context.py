@@ -316,7 +316,7 @@ def test_video_attachments_reach_both_image_protocols(tmp_path):
     import base64
     import io
 
-    import av
+    av = pytest.importorskip("av")
     from PIL import Image
     from veadk.runtime.codex.translate import build_content_attachments
 
@@ -350,3 +350,14 @@ def test_video_attachments_reach_both_image_protocols(tmp_path):
         for frame in pi_frames
     ]
     assert rgb[0][0] > 200 and rgb[-1][2] > 200
+
+
+def test_video_without_decoder_reports_the_runtime_install(monkeypatch):
+    import sys
+
+    from veadk.runtime.media_frames import sampled_frames
+
+    monkeypatch.setitem(sys.modules, "av", None)
+    assert sampled_frames(b"still", "image/png") is None
+    with pytest.raises(ImportError, match=r"veadk-python\[piagent\]"):
+        sampled_frames(b"video", "video/mp4")
