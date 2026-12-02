@@ -378,10 +378,17 @@ class VeFaaS:
         *,
         cpu_milli: int | None = None,
         memory_mb: int | None = None,
+        extra_envs: dict[str, str] | None = None,
     ):
         # Read envs
         envs = []
-        for key, value in veadk.config.veadk_environments.items():
+        merged_envs = {
+            key: value
+            for key, value in veadk.config.veadk_environments.items()
+            if value is not None
+        }
+        merged_envs.update(extra_envs or {})
+        for key, value in merged_envs.items():
             envs.append(EnvForCreateFunctionInput(key=key, value=value))
         logger.info(
             f"Fetch {len(envs)} environment variables.",
@@ -875,6 +882,10 @@ class VeFaaS:
                 f"VeFaaS application {application_name} with ID {app_id} released."
             )
             logger.info(f"VeFaaS application {application_name} updated on {url}.")
+            self.merge_function_envs_and_release(
+                function_id=function_id,
+                extra_envs={"VEADK_A2A_PUBLIC_URL": url},
+            )
             return url, app_id, function_id
 
         finally:
@@ -1225,6 +1236,10 @@ class VeFaaS:
             logger.info(
                 f"VeFaaS application {name} with ID {existing_app_id} updated on {url}."
             )
+            self.merge_function_envs_and_release(
+                function_id=function_id,
+                extra_envs={"VEADK_A2A_PUBLIC_URL": url},
+            )
             return url, existing_app_id, function_id
 
         # Give default names
@@ -1256,8 +1271,17 @@ class VeFaaS:
             f"Start to create VeFaaS function {function_name} with path {path}. Gateway: {gateway_name}, Gateway Service: {gateway_service_name}, Gateway Upstream: {gateway_upstream_name}."
         )
         try:
+            # The template validates VEADK_A2A_PUBLIC_URL at import time, but
+            # the real public URL is only known after the first release.  Seed
+            # a syntactically valid placeholder so the first release can boot,
+            # then replace it with the real URL and release again below.
+            pending_public_url = "http://veadk-a2a-public-url-pending.invalid"
             function_name, function_id = self._create_function(
-                function_name, path, cpu_milli=cpu_milli, memory_mb=memory_mb
+                function_name,
+                path,
+                cpu_milli=cpu_milli,
+                memory_mb=memory_mb,
+                extra_envs={"VEADK_A2A_PUBLIC_URL": pending_public_url},
             )
             logger.info(
                 f"VeFaaS function {function_name} with ID {function_id} created."
@@ -1277,6 +1301,10 @@ class VeFaaS:
             logger.info(f"VeFaaS application {name} with ID {app_id} created.")
             logger.info(f"Start to release VeFaaS application {app_id}.")
             url = self._release_application(app_id)
+            self.merge_function_envs_and_release(
+                function_id=function_id,
+                extra_envs={"VEADK_A2A_PUBLIC_URL": url},
+            )
             self._set_function_min_instance(function_id, max_instance=max_instance)
             self.ensure_application_route_methods(
                 app_id,

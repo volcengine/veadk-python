@@ -279,6 +279,7 @@ def test_vefaas_update_code_uses_resource_updating_bundle_path(
     )
     service._replace_application_code_bundle = Mock()
     service._release_application = Mock(return_value="https://studio.example")
+    service.merge_function_envs_and_release = Mock()
     service._set_function_min_instance = Mock()
     service.ensure_application_route_methods = Mock()
 
@@ -326,6 +327,7 @@ def test_vefaas_deploy_updates_existing_application_in_place() -> None:
     service.update_application_code_bundle = Mock(
         return_value="https://studio.example.com"
     )
+    service.merge_function_envs_and_release = Mock()
     service._create_function = Mock()
     service._create_application = Mock()
 
@@ -498,6 +500,7 @@ def test_vefaas_deploy_can_disable_gateway_cors() -> None:
     service._create_function = Mock(return_value=("studio-app-fn", "function-id"))
     service._create_application = Mock(return_value="application-id")
     service._release_application = Mock(return_value="https://studio.example.com")
+    service.merge_function_envs_and_release = Mock()
     service._set_function_min_instance = Mock()
     service.ensure_application_route_methods = Mock()
 
