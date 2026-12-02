@@ -74,8 +74,8 @@ except Exception:  # pragma: no cover - depends on the install extras
 
 logger = get_logger(__name__)
 
-#: Same shape as ``tools_bridge.Executor``: ``(args, call_id) -> JSON string``.
-Executor = Callable[[dict[str, Any], str], Awaitable[str]]
+#: Same shape as ``tools_bridge.Executor``.
+Executor = Callable[[dict[str, Any], str], Awaitable[str | types.CallToolResult]]
 
 #: Executor payload statuses that mean the Codex turn has to stop.
 INTERRUPT_STATUSES = frozenset(
@@ -551,6 +551,9 @@ class McpBridge:
             message = f"Tool `{name}` failed: {type(e).__name__}: {e}"
             return _text_result(message[:_ERROR_TEXT_LIMIT], is_error=True)
 
+        if isinstance(raw, types.CallToolResult):
+            _log("failed" if raw.isError else "completed")
+            return types.ServerResult(raw)
         text = raw if isinstance(raw, str) else json.dumps(raw, default=str)
         try:
             payload = json.loads(text)

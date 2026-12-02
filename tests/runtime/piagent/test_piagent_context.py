@@ -25,6 +25,7 @@ from google.genai import types
 
 from veadk.runtime.piagent.config import PiAgentModelConfig
 from veadk.runtime.piagent.context_bridge import build_pi_messages, pi_context_extension
+from veadk.runtime.piagent.translate import build_prompt_from_llm_request
 
 
 MODEL = PiAgentModelConfig(
@@ -260,3 +261,103 @@ async def test_context_file_is_cleaned_on_cancellation():
     with pytest.raises(asyncio.CancelledError):
         await task
     assert not paths[0].parent.exists()
+
+
+@pytest.mark.parametrize("caption", ["", "describe these images"])
+def test_user_images_reach_pi_in_order_even_without_text(caption):
+    parts = [
+        types.Part.from_bytes(data=b"first", mime_type="image/png"),
+        *([types.Part(text=caption)] if caption else []),
+        types.Part.from_bytes(data=b"second", mime_type="image/jpeg"),
+    ]
+    request = LlmRequest(contents=[types.Content(role="user", parts=parts)])
+    assert build_prompt_from_llm_request(request).strip()
+    assert build_pi_messages(request, MODEL)[0]["content"] == [
+        {"type": "image", "data": "Zmlyc3Q=", "mimeType": "image/png"},
+        *([{"type": "text", "text": caption}] if caption else []),
+        {"type": "image", "data": "c2Vjb25k", "mimeType": "image/jpeg"},
+    ]
+
+
+def test_animated_gif_becomes_ordered_visual_frames_for_both_engines(tmp_path):
+    import base64
+    import io
+
+    from PIL import Image
+
+    from veadk.runtime.codex.translate import build_content_attachments
+
+    encoded = io.BytesIO()
+    first = Image.new("RGB", (12, 6), "red")
+    last = Image.new("RGB", (12, 6), "blue")
+    first.save(encoded, format="GIF", save_all=True, append_images=[last], duration=100)
+    content = types.Content(
+        role="user",
+        parts=[types.Part.from_bytes(data=encoded.getvalue(), mime_type="image/gif")],
+    )
+    pi = build_pi_messages(_request(content), MODEL)[0]["content"]
+    colors = [
+        Image.open(io.BytesIO(base64.b64decode(p["data"])))
+        .convert("RGB")
+        .getpixel((0, 0))
+        for p in pi
+        if p["type"] == "image"
+    ]
+    assert colors == [(255, 0, 0), (0, 0, 255)]
+    items = build_content_attachments(content, str(tmp_path))
+    assert [
+        Image.open(p["value"]).convert("RGB").getpixel((0, 0))
+        for p in items
+        if p["kind"] == "local_image"
+    ] == colors
+
+
+def test_video_attachments_reach_both_image_protocols(tmp_path):
+    import base64
+    import io
+
+    av = pytest.importorskip("av")
+    from PIL import Image
+    from veadk.runtime.codex.translate import build_content_attachments
+
+    encoded = io.BytesIO()
+    with av.open(encoded, "w", format="mp4") as writer:
+        stream = writer.add_stream("mpeg4", rate=1)
+        stream.width, stream.height = 32, 16
+        stream.pix_fmt = "yuv420p"
+        for color in ("red", "blue"):
+            frame = av.VideoFrame.from_image(Image.new("RGB", (32, 16), color))
+            writer.mux(stream.encode(frame))
+        writer.mux(stream.encode())
+
+    content = types.Content(
+        role="user",
+        parts=[types.Part.from_bytes(data=encoded.getvalue(), mime_type="video/mp4")],
+    )
+    assert "[Video]" in build_prompt_from_llm_request(_request(content))
+    pi = build_pi_messages(_request(content), MODEL)[0]["content"]
+    codex = build_content_attachments(content, str(tmp_path))
+    pi_frames = [base64.b64decode(item["data"]) for item in pi]
+    codex_frames = [
+        Path(item["value"]).read_bytes()
+        for item in codex
+        if item["kind"] == "local_image"
+    ]
+    assert pi_frames == codex_frames
+    assert len(pi_frames) == 2
+    rgb = [
+        Image.open(io.BytesIO(frame)).convert("RGB").getpixel((0, 0))
+        for frame in pi_frames
+    ]
+    assert rgb[0][0] > 200 and rgb[-1][2] > 200
+
+
+def test_video_without_decoder_reports_the_runtime_install(monkeypatch):
+    import sys
+
+    from veadk.runtime.media_frames import sampled_frames
+
+    monkeypatch.setitem(sys.modules, "av", None)
+    assert sampled_frames(b"still", "image/png") is None
+    with pytest.raises(ImportError, match=r"veadk-python\[piagent\]"):
+        sampled_frames(b"video", "video/mp4")

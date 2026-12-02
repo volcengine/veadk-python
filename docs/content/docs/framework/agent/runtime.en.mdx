@@ -43,11 +43,15 @@ Install the optional dependency before using the Codex runtime:
 pip install "veadk-python[codex]"
 ```
 
+For video input with Pi alone, install `veadk-python[piagent]`. The Codex extra already includes the same decoder. Text, still images and GIFs work with the base Pi installation.
+
 Install the optional dependency before using the DSH runtime:
 
 ```bash
 pip install "veadk-python[dsh]"
 ```
+
+With `piagent`, ADK tools retain their JSON Schema in model requests. Models with vision support can receive inline user images (`types.Part.from_bytes`), including messages containing only images. If the model provider rejects a request, its error is reported to the caller when Pi finishes retrying.
 
 ### DeepSeek Harness installation and runtime state
 
@@ -451,6 +455,8 @@ The runtime emits the following metrics through the process's OpenTelemetry Mete
 | `veadk.codex.turn.duration` | Histogram | s | Same as `veadk.codex.turn` | Turn duration. |
 | `veadk.codex.turn.startup` | Histogram | s | `transport` | Time from invocation start to the Codex turn starting. |
 | `veadk.codex.turn.tokens` | Counter | token | `transport`; `kind`: `input`/`output`/`cached_input`/`reasoning_output` | Token usage of turns. |
+
+Pi and Codex pass inline MP4, MOV, WebM, and animated GIF inputs to vision models as an ordered sample of up to eight frames, including the first and last. This represents visual content only. Audio tracks are not transcribed. Single-frame images keep their original input path. Codex also preserves images returned by MCP tools as image content.
 
 ## Support matrix
 

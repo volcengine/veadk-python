@@ -43,11 +43,15 @@ agent = Agent(name="assistant", runtime="codex")
 pip install "veadk-python[codex]"
 ```
 
+单独使用 Pi 读取视频时，安装 `veadk-python[piagent]`。Codex 安装选项已经包含同一解码器。Pi 的文本、静态图片和 GIF 输入沿用基础安装。
+
 使用 DSH runtime 前安装可选依赖：
 
 ```bash
 pip install "veadk-python[dsh]"
 ```
+
+使用 `piagent` 时，模型会收到 ADK 工具的完整 JSON Schema。向支持视觉输入的模型发送消息时，可以用 `types.Part.from_bytes` 附上图片，也可以只发图片。如果模型服务拒绝请求，Pi 在重试结束后会把服务返回的错误原因传给调用方。
 
 ### DeepSeek Harness 安装与运行态
 
@@ -419,6 +423,8 @@ runtime 通过进程的 OpenTelemetry MeterProvider 上报以下指标；未配�
 | `veadk.codex.turn.duration` | Histogram | s | 同 `veadk.codex.turn` | 回合耗时。 |
 | `veadk.codex.turn.startup` | Histogram | s | `transport` | 从调用开始到 Codex 回合开始的耗时。 |
 | `veadk.codex.turn.tokens` | Counter | token | `transport`；`kind`：`input`/`output`/`cached_input`/`reasoning_output` | 回合 token 用量。 |
+
+Pi 和 Codex 将内联 MP4、MOV、WebM 和动态 GIF 转为按顺序排列的图像输入，最多取八帧，包含首尾帧。该方式用于理解画面，不转录音轨。静态图片沿用原有传递方式，Codex 也会保留 MCP 工具返回的图片类型。
 
 ## 支持矩阵
 

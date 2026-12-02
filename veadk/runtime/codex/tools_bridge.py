@@ -42,7 +42,9 @@ from dataclasses import dataclass, field
 from typing import TYPE_CHECKING, Any, Awaitable, Callable
 
 from google.adk.events.event import Event
+from google.adk.tools.mcp_tool.mcp_tool import McpTool
 from google.genai import types
+from mcp.types import CallToolResult
 
 from veadk.utils.adk_compat import get_event_function_responses
 from veadk.utils.logger import get_logger
@@ -57,7 +59,7 @@ if TYPE_CHECKING:
 logger = get_logger(__name__)
 
 EventSink = Callable[[Event], Awaitable[None]]
-Executor = Callable[[dict[str, Any], str], Awaitable[str]]
+Executor = Callable[[dict[str, Any], str], Awaitable[str | CallToolResult]]
 TRANSFERRED_STATUS = "transferred"
 
 
@@ -437,7 +439,7 @@ def _make_executor(
         if event_sink is not None:
             await event_sink(event)
 
-    async def _run(args: dict[str, Any], call_id: str) -> str:
+    async def _run(args: dict[str, Any], call_id: str) -> str | CallToolResult:
         started_at = time.monotonic()
         logger.debug(
             "codex_tool_start invocation_id=%s call_id=%s tool=%s",
@@ -576,6 +578,16 @@ def _make_executor(
                 else "completed"
             )
         _log_complete(status)
+        if (
+            isinstance(tool, McpTool)
+            and isinstance(payload, dict)
+            and isinstance(payload.get("content"), list)
+        ):
+            if any(
+                isinstance(part, dict) and part.get("type") == "image"
+                for part in payload["content"]
+            ):
+                return CallToolResult.model_validate(payload)
         if isinstance(payload, str):
             return payload
         try:

@@ -75,7 +75,11 @@ veadk = "veadk.cli.cli:veadk"
 github-cicd = [
     "PyNaCl>=1.5.0", # Encrypt GitHub Actions secrets for Runtime delivery
 ]
+piagent = [
+    "av>=14,<17", # Decode inline video for Pi
+]
 codex = [
+    "av>=14,<17", # Decode inline video for Codex
     # The SDK pins its matching `openai-codex-cli-bin` (the Codex binary)
     # exactly, so the binary is not listed here. Bump both together by bumping
     # this pin.

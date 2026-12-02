@@ -798,6 +798,7 @@ def test_model_config_uses_custom_provider():
     assert provider["api"] == "openai-completions"
     assert provider["apiKey"] == "$VEADK_PI_MODEL_API_KEY"
     assert provider["models"][0]["id"] == "doubao-primary"
+    assert "image" in provider["models"][0]["input"]
 
 
 def test_piagent_config_defaults_to_temp_agent_dir(monkeypatch):
@@ -1387,24 +1388,30 @@ async def test_transfer_tool_executor_emits_adk_transfer_action():
     assert any(event.actions.transfer_to_agent == "worker" for event in emitted)
 
 
-def test_render_extension_uses_pi_tool_shape():
+@pytest.mark.parametrize("union_key", ["anyOf", "oneOf"])
+def test_render_extension_preserves_tool_schema(union_key):
     spec = PiToolSpec(
         name="get_weather",
         label="get_weather",
         description="Get weather.",
         parameters={
             "type": "object",
-            "properties": {"city": {"type": "string", "description": "City"}},
-            "required": ["city"],
+            "$defs": {"city": {"type": "string", "minLength": 1}},
+            "properties": {
+                "city": {"$ref": "#/$defs/city"},
+                "coordinates": {"type": "array"},
+            },
+            union_key: [{"required": ["city"]}, {"required": ["coordinates"]}],
+            "additionalProperties": False,
         },
         original_name="get_weather",
     )
 
     source = render_extension([spec], "http://127.0.0.1:1234", "token")
 
-    assert 'import { Type } from "typebox";' in source
     assert 'name: "get_weather"' in source
-    assert "parameters: Type.Object({city: Type.String" in source
+    literal = source.split("parameters: JSON.parse(", 1)[1].split("),\n", 1)[0]
+    assert json.loads(json.loads(literal)) == spec.parameters
     assert "async execute(toolCallId, params, signal" in source
     assert "return data.result ??" in source
 
@@ -2138,3 +2145,96 @@ async def test_long_running_bridge_pauses_then_resumes_with_history(
     assert "finished-value" in prompt and "call-weather" in prompt
     assert prompt.count("start the job") == 1
     assert initialized == ["Beijing"]
+
+
+def test_pi_reports_terminal_provider_error_after_partial_output():
+    translator = PiEventTranslator(author="agent", invocation_id="inv-1")
+    failed = {
+        "role": "assistant",
+        "stopReason": "error",
+        "errorMessage": "400: invalid tool parameters",
+        "content": [],
+    }
+    translator.event_to_adk_events(
+        {
+            "type": "message_update",
+            "assistantMessageEvent": {"type": "text_delta", "delta": "partial"},
+        }
+    )
+    assert (
+        translator.event_to_adk_events({"type": "message_end", "message": failed}) == []
+    )
+    assert translator.event_to_adk_events({"type": "turn_end", "message": failed}) == []
+    with pytest.raises(RuntimeError, match="400: invalid tool parameters"):
+        translator.event_to_adk_events(
+            {"type": "agent_end", "messages": [failed], "willRetry": False}
+        )
+
+
+def test_pi_retry_can_recover_from_provider_error():
+    translator = PiEventTranslator(author="agent", invocation_id="inv-1")
+    failed = {
+        "role": "assistant",
+        "stopReason": "error",
+        "errorMessage": "temporarily unavailable",
+    }
+    translator.event_to_adk_events({"type": "message_end", "message": failed})
+    assert (
+        translator.event_to_adk_events(
+            {"type": "agent_end", "messages": [failed], "willRetry": True}
+        )
+        == []
+    )
+    done = {
+        "role": "assistant",
+        "content": [{"type": "text", "text": "OK"}],
+        "stopReason": "stop",
+    }
+    emitted = translator.event_to_adk_events({"type": "message_end", "message": done})
+    assert emitted[0].content.parts[0].text == "OK"
+    assert translator.event_to_adk_events({"type": "agent_settled"}) == []
+
+
+@pytest.mark.asyncio
+async def test_pi_client_waits_through_announced_retry(monkeypatch):
+    client = PiAgentRpcClient(SimpleNamespace(timeout_seconds=30))
+    events = iter(
+        [
+            {"type": "agent_end", "willRetry": True},
+            {"type": "agent_start"},
+            {"type": "agent_end", "willRetry": False},
+            {"type": "agent_settled"},
+        ]
+    )
+    timeouts = []
+
+    async def write(_):
+        pass
+
+    async def read(*, timeout):
+        timeouts.append(timeout)
+        return next(events)
+
+    monkeypatch.setattr(client, "_write", write)
+    monkeypatch.setattr(client, "_read", read)
+    assert len([e async for e in client.prompt("test")]) == 4
+    assert timeouts == [30, 30, 30, 1]
+
+
+def test_pi_redacts_model_credential_in_terminal_streaming_error():
+    translator = PiEventTranslator(
+        author="agent", invocation_id="inv-1", model_api_key="test-credential"
+    )
+    translator.event_to_adk_events(
+        {
+            "type": "message_update",
+            "assistantMessageEvent": {
+                "type": "error",
+                "reason": "error",
+                "error": {"errorMessage": "rejected test-credential"},
+            },
+        }
+    )
+    with pytest.raises(RuntimeError, match=r"rejected \[redacted\]") as caught:
+        translator.event_to_adk_events({"type": "agent_settled"})
+    assert "test-credential" not in str(caught.value)
