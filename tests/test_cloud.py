@@ -117,6 +117,38 @@ def test_vefaas_merge_function_envs_skips_when_already_present() -> None:
     service.client.release.assert_not_called()
 
 
+def test_vefaas_merge_function_envs_raises_on_failed_release() -> None:
+    service = VeFaaS(access_key="ak", secret_key="sk")
+    service.client = Mock()
+    service.client.get_function.return_value = SimpleNamespace(envs=[])
+    service.client.get_release_status.return_value = SimpleNamespace(status="Failed")
+
+    with pytest.raises(RuntimeError, match="re-release failed"):
+        service.merge_function_envs_and_release(
+            "fn-1", {"VEADK_A2A_PUBLIC_URL": "https://example.com"}
+        )
+
+
+def test_vefaas_merge_function_envs_warns_on_timeout(caplog) -> None:
+    service = VeFaaS(access_key="ak", secret_key="sk")
+    service.client = Mock()
+    service.client.get_function.return_value = SimpleNamespace(envs=[])
+    service.client.get_release_status.side_effect = lambda *args, **kwargs: (
+        SimpleNamespace(status="Deploying")
+    )
+
+    with (
+        patch("time.sleep") as sleep,
+        caplog.at_level("WARNING"),
+    ):
+        service.merge_function_envs_and_release(
+            "fn-1", {"VEADK_A2A_PUBLIC_URL": "https://example.com"}
+        )
+
+    assert "did not settle within timeout" in caplog.text
+    assert sleep.call_count == 60
+
+
 @pytest.mark.parametrize("provider", ["volcengine", "byteplus"])
 @pytest.mark.parametrize("existing", [False, True])
 @pytest.mark.parametrize("studio_resources", [False, True])
@@ -262,6 +294,7 @@ def test_vefaas_update_code_uses_resource_updating_bundle_path(
 ) -> None:
     project = tmp_path / "agent"
     project.mkdir()
+    (project / "requirements.txt").write_text("requests\n")
     service = object.__new__(VeFaaS)
     service.find_app_id_by_name = Mock(return_value="application-id")
     service._get_application_status = Mock(
@@ -295,7 +328,8 @@ def test_vefaas_update_code_uses_resource_updating_bundle_path(
 
     def _cookiecutter(*, output_dir: str, extra_context: dict, **_: object) -> None:
         package = Path(output_dir) / str(extra_context["local_dir_name"])
-        (package / "src").mkdir(parents=True)
+        (package / "src" / "agent").mkdir(parents=True)
+        (package / "src" / "agent" / "old.py").write_text("old = True\n")
 
     monkeypatch.setattr(
         "veadk.integrations.ve_faas.ve_faas.formatted_timestamp", lambda: "stamp"
@@ -317,6 +351,10 @@ def test_vefaas_update_code_uses_resource_updating_bundle_path(
         environment_overrides=None,
         request_timeout=1800,
     )
+    files = captured["files"]
+    assert files["requirements.txt"] == "requests\n"
+    assert files["agent/requirements.txt"] == "requests\n"
+    assert "agent/old.py" not in files
     service._set_function_min_instance.assert_called_once_with("function-id")
 
 
@@ -381,6 +419,55 @@ def test_vefaas_update_code_uses_rendered_src_in_place(
     assert files["app.py"] == "app = None\n"
     assert files["requirements.txt"] == "./a2a14_smoke/x.whl\n"
     assert files["a2a14_smoke/x.whl"] == "wheel"
+
+
+def test_vefaas_update_code_warns_without_requirements(
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path,
+    caplog,
+) -> None:
+    project = tmp_path / "agent"
+    project.mkdir()
+    (project / "agent.py").write_text("agent = None\n")
+
+    service = object.__new__(VeFaaS)
+    service.find_app_id_by_name = Mock(return_value="application-id")
+    service._get_application_status = Mock(
+        return_value=(
+            "deploy_success",
+            {
+                "Result": {
+                    "CloudResource": '{"framework":{"function":'
+                    '{"Id":"function-id","Name":"studio-app-fn"}}}'
+                }
+            },
+        )
+    )
+    service._replace_application_code_bundle = Mock()
+    service._release_application = Mock(return_value="https://studio.example")
+    service.merge_function_envs_and_release = Mock()
+    service._set_function_min_instance = Mock()
+    service.ensure_application_route_methods = Mock()
+
+    def _cookiecutter(*, output_dir: str, extra_context: dict, **_: object) -> None:
+        package = Path(output_dir) / str(extra_context["local_dir_name"])
+        (package / "src").mkdir(parents=True)
+
+    monkeypatch.setattr(
+        "veadk.integrations.ve_faas.ve_faas.formatted_timestamp", lambda: "stamp"
+    )
+    monkeypatch.setattr(
+        "veadk.integrations.ve_faas.ve_faas.tempfile.gettempdir",
+        lambda: str(tmp_path),
+    )
+    monkeypatch.setattr(
+        "veadk.integrations.ve_faas.ve_faas.cookiecutter", _cookiecutter
+    )
+
+    with caplog.at_level("WARNING"):
+        service._update_function_code("studio-app", str(project))
+
+    assert "No requirements.txt found" in caplog.text
 
 
 def test_vefaas_deploy_updates_existing_application_in_place() -> None:

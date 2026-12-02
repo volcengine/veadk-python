@@ -662,6 +662,32 @@ def test_runner_run_async_signature_is_introspectable():
     )
 
 
+@pytest.mark.asyncio
+async def test_runner_run_async_interceptor_executes():
+    from google.adk.sessions import InMemorySessionService
+    from google.genai import types
+
+    from veadk import Runner
+
+    sessions = InMemorySessionService()
+    await sessions.create_session(app_name="app", user_id="u", session_id="s")
+    runner = Runner(
+        agent=EchoAgent(name="echo"),
+        app_name="app",
+        session_service=sessions,
+        user_id="u",
+    )
+    events = [
+        event
+        async for event in runner.run_async(
+            user_id="u",
+            session_id="s",
+            new_message=types.Content(role="user", parts=[types.Part(text="ping")]),
+        )
+    ]
+    assert events[-1].content.parts[0].text == "pong"
+
+
 def test_cloud_part_str_returns_text():
     assert str(CloudPart(text="hello")) == "hello"
 
