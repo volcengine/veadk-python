@@ -49,6 +49,8 @@ Install the optional dependency before using the DSH runtime:
 pip install "veadk-python[dsh]"
 ```
 
+With `piagent`, ADK tools retain their JSON Schema in model requests. Models with vision support can receive inline user images (`types.Part.from_bytes`), including messages containing only images. If the model provider rejects a request, its error is reported to the caller when Pi finishes retrying.
+
 ### DeepSeek Harness installation and runtime state
 
 `runtime="dsh"` follows the Codex-style installation model, not PiAgent's first-run downloader model:

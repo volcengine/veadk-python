@@ -16,6 +16,7 @@
 
 from __future__ import annotations
 
+import base64
 import json
 import os
 import tempfile
@@ -27,7 +28,7 @@ from typing import Any, Iterator
 from google.adk.models.llm_request import LlmRequest
 
 from veadk.runtime.piagent.config import PiAgentModelConfig
-from veadk.runtime.piagent.translate import _system_instruction_text
+from veadk.runtime.piagent.translate import _system_instruction_text, _user_image
 
 
 def build_pi_messages(
@@ -98,6 +99,14 @@ def build_pi_messages(
         for part in content.parts or []:
             if part.text and not part.thought:
                 blocks.append({"type": "text", "text": part.text})
+            elif (blob := _user_image(content, part)) is not None:
+                blocks.append(
+                    {
+                        "type": "image",
+                        "mimeType": blob.mime_type,
+                        "data": base64.b64encode(blob.data or b"").decode("ascii"),
+                    }
+                )
             elif call := part.function_call:
                 while not call.id and f"veadk-call-{call_number}" in used_ids:
                     call_number += 1

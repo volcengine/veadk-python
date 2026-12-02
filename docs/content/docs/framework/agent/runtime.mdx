@@ -49,6 +49,8 @@ pip install "veadk-python[codex]"
 pip install "veadk-python[dsh]"
 ```
 
+使用 `piagent` 时，模型会收到 ADK 工具的完整 JSON Schema。向支持视觉输入的模型发送消息时，可以用 `types.Part.from_bytes` 附上图片，也可以只发图片。如果模型服务拒绝请求，Pi 在重试结束后会把服务返回的错误原因传给调用方。
+
 ### DeepSeek Harness 安装与运行态
 
 `runtime="dsh"` 采用和 Codex 类似的安装模型，而不是 PiAgent 的首次运行下载模型：

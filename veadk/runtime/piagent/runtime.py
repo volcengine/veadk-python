@@ -164,6 +164,7 @@ class PiAgentRuntime(BaseRuntime):
                 author=agent.name,
                 invocation_id=ctx.invocation_id,
                 bridged_tool_names=set(tool_bundle.executors),
+                model_api_key=config.model.api_key,
             )
             # Buffered unconditionally: gating this on a registered after-model
             # callback made otherwise identical agents produce different event

@@ -142,7 +142,10 @@ class PiAgentRpcClient:
             if event_type == "agent_settled":
                 return
             if event_type == "agent_end":
-                saw_agent_end = True
+                # Retry backoff can exceed the grace period for older Pi versions.
+                saw_agent_end = not item.get("willRetry", False)
+            elif event_type in ("agent_start", "auto_retry_start"):
+                saw_agent_end = False
             if (
                 event_type == "response"
                 and not response_seen

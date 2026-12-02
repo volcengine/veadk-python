@@ -90,7 +90,7 @@ class PiAgentModelConfig:
                         {
                             "id": self.model,
                             "name": self.model,
-                            "input": ["text"],
+                            "input": ["text", "image"],
                         }
                     ],
                 }

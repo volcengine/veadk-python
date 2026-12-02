@@ -183,7 +183,6 @@ async def _write_json_response(
 def render_extension(specs: list[PiToolSpec], bridge_url: str, token: str) -> str:
     registrations = "\n\n".join(_render_tool(spec) for spec in specs)
     return (
-        'import { Type } from "typebox";\n\n'
         f"const BRIDGE_URL = {_js(bridge_url)};\n"
         f"const TOKEN = {_js(token)};\n\n"
         "async function callBridge(toolName, toolCallId, params, signal) {\n"
@@ -213,13 +212,12 @@ def render_extension(specs: list[PiToolSpec], bridge_url: str, token: str) -> st
 
 
 def _render_tool(spec: PiToolSpec) -> str:
-    parameters = _schema_to_typebox(spec.parameters)
     return (
         "  pi.registerTool({\n"
         f"    name: {_js(spec.name)},\n"
         f"    label: {_js(spec.label)},\n"
         f"    description: {_js(spec.description)},\n"
-        f"    parameters: {parameters},\n"
+        f"    parameters: JSON.parse({_js(_js(spec.parameters))}),\n"
         "    async execute(toolCallId, params, signal, _onUpdate, _ctx) {\n"
         f"      return await callBridge({_js(spec.name)}, toolCallId, params, signal);\n"
         "    },\n"
@@ -227,86 +225,8 @@ def _render_tool(spec: PiToolSpec) -> str:
     )
 
 
-def _schema_to_typebox(schema: Any) -> str:
-    if not isinstance(schema, dict):
-        return "Type.Object({})"
-
-    for union_key in ("anyOf", "oneOf"):
-        union_items = schema.get(union_key)
-        if isinstance(union_items, list) and union_items:
-            variants = ", ".join(_schema_to_typebox(item) for item in union_items)
-            options = _type_options(schema.get("description"))
-            return f"Type.Union([{variants}]{options})"
-
-    if "const" in schema:
-        options = _type_options(schema.get("description"))
-        return f"Type.Literal({_js(schema['const'])}{options})"
-
-    schema_type = schema.get("type")
-    description = schema.get("description")
-    options = _type_options(description)
-
-    if isinstance(schema_type, list):
-        variants = ", ".join(
-            "Type.Null()" if item == "null" else _schema_to_typebox({"type": item})
-            for item in schema_type
-            if isinstance(item, str)
-        )
-        return f"Type.Union([{variants}]{options})" if variants else "Type.Any()"
-
-    enum_values = schema.get("enum")
-    if isinstance(enum_values, list) and enum_values:
-        literals = ", ".join(f"Type.Literal({_js(v)})" for v in enum_values)
-        return f"Type.Union([{literals}]{options})"
-
-    if schema_type == "string":
-        return f"Type.String({options.lstrip(', ')})" if options else "Type.String()"
-    if schema_type == "integer":
-        return f"Type.Integer({options.lstrip(', ')})" if options else "Type.Integer()"
-    if schema_type == "number":
-        return f"Type.Number({options.lstrip(', ')})" if options else "Type.Number()"
-    if schema_type == "boolean":
-        return f"Type.Boolean({options.lstrip(', ')})" if options else "Type.Boolean()"
-    if schema_type == "array":
-        items = _schema_to_typebox(schema.get("items") or {})
-        return f"Type.Array({items}{options})"
-    if schema_type == "object" or "properties" in schema:
-        return _object_schema_to_typebox(schema, options)
-    return f"Type.Any({options.lstrip(', ')})" if options else "Type.Any()"
-
-
-def _object_schema_to_typebox(schema: dict[str, Any], options: str) -> str:
-    props = schema.get("properties")
-    if not isinstance(props, dict):
-        props = {}
-    if not props and isinstance(schema.get("additionalProperties"), dict):
-        value_type = _schema_to_typebox(schema["additionalProperties"])
-        return f"Type.Record(Type.String(), {value_type}{options})"
-    required = set(schema.get("required") or [])
-    rendered: list[str] = []
-    for name, subschema in props.items():
-        expr = _schema_to_typebox(subschema)
-        if name not in required:
-            expr = f"Type.Optional({expr})"
-        rendered.append(f"{_js_prop(str(name))}: {expr}")
-    body = ", ".join(rendered)
-    return f"Type.Object({{{body}}}{options})"
-
-
-def _type_options(description: Any) -> str:
-    if not description:
-        return ""
-    return f", {{ description: {_js(str(description))} }}"
-
-
 def _js(value: Any) -> str:
     return json.dumps(value, ensure_ascii=False)
-
-
-def _js_prop(name: str) -> str:
-    if name.replace("_", "").isalnum() and (name[:1].isalpha() or name.startswith("_")):
-        return name
-    return _js(name)
 
 
 def _tool_result_to_pi_result(value: Any) -> dict[str, Any]:

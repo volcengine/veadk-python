@@ -25,6 +25,7 @@ from google.genai import types
 
 from veadk.runtime.piagent.config import PiAgentModelConfig
 from veadk.runtime.piagent.context_bridge import build_pi_messages, pi_context_extension
+from veadk.runtime.piagent.translate import build_prompt_from_llm_request
 
 
 MODEL = PiAgentModelConfig(
@@ -260,3 +261,19 @@ async def test_context_file_is_cleaned_on_cancellation():
     with pytest.raises(asyncio.CancelledError):
         await task
     assert not paths[0].parent.exists()
+
+
+@pytest.mark.parametrize("caption", ["", "describe these images"])
+def test_user_images_reach_pi_in_order_even_without_text(caption):
+    parts = [
+        types.Part.from_bytes(data=b"first", mime_type="image/png"),
+        *([types.Part(text=caption)] if caption else []),
+        types.Part.from_bytes(data=b"second", mime_type="image/jpeg"),
+    ]
+    request = LlmRequest(contents=[types.Content(role="user", parts=parts)])
+    assert build_prompt_from_llm_request(request).strip()
+    assert build_pi_messages(request, MODEL)[0]["content"] == [
+        {"type": "image", "data": "Zmlyc3Q=", "mimeType": "image/png"},
+        *([{"type": "text", "text": caption}] if caption else []),
+        {"type": "image", "data": "c2Vjb25k", "mimeType": "image/jpeg"},
+    ]
