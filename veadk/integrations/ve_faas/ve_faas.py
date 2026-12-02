@@ -853,18 +853,28 @@ class VeFaaS:
         tmp_path = temp_base / tmp_dir_name
 
         try:
-            agent_dir = tmp_path / "src" / user_proj_path.name.replace("-", "_")
-            if agent_dir.exists():
-                shutil.rmtree(agent_dir)
-            agent_dir.mkdir(parents=True, exist_ok=True)
-            shutil.copytree(user_proj_path, agent_dir, dirs_exist_ok=True)
-            user_requirements = user_proj_path / "requirements.txt"
-
-            if user_requirements.exists():
-                logger.debug("Using user-provided requirements.txt")
-                shutil.copy(user_requirements, tmp_path / "src" / "requirements.txt")
+            if (user_proj_path / "app.py").exists():
+                # `veadk init` projects pass the rendered `src` directory to
+                # deploy().  Update that directory in place instead of nesting
+                # it under `src/<project-name>`, which would break relative
+                # requirements paths such as local wheels.
+                logger.debug("Updating an already-rendered src directory in place")
+                shutil.copytree(user_proj_path, tmp_path / "src", dirs_exist_ok=True)
             else:
-                logger.warning("No requirements.txt found, using template default")
+                agent_dir = tmp_path / "src" / user_proj_path.name.replace("-", "_")
+                if agent_dir.exists():
+                    shutil.rmtree(agent_dir)
+                agent_dir.mkdir(parents=True, exist_ok=True)
+                shutil.copytree(user_proj_path, agent_dir, dirs_exist_ok=True)
+                user_requirements = user_proj_path / "requirements.txt"
+
+                if user_requirements.exists():
+                    logger.debug("Using user-provided requirements.txt")
+                    shutil.copy(
+                        user_requirements, tmp_path / "src" / "requirements.txt"
+                    )
+                else:
+                    logger.warning("No requirements.txt found, using template default")
 
             self._replace_application_code_bundle(
                 function_id=function_id,

@@ -277,7 +277,17 @@ def test_vefaas_update_code_uses_resource_updating_bundle_path(
             },
         )
     )
-    service._replace_application_code_bundle = Mock()
+    captured: dict[str, object] = {}
+
+    def _capture(**kwargs: object) -> None:
+        uploaded = Path(str(kwargs["path"]))
+        captured["files"] = {
+            path.relative_to(uploaded).as_posix(): path.read_text()
+            for path in uploaded.rglob("*")
+            if path.is_file()
+        }
+
+    service._replace_application_code_bundle = Mock(side_effect=_capture)
     service._release_application = Mock(return_value="https://studio.example")
     service.merge_function_envs_and_release = Mock()
     service._set_function_min_instance = Mock()
@@ -308,6 +318,69 @@ def test_vefaas_update_code_uses_resource_updating_bundle_path(
         request_timeout=1800,
     )
     service._set_function_min_instance.assert_called_once_with("function-id")
+
+
+def test_vefaas_update_code_uses_rendered_src_in_place(
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path,
+) -> None:
+    src = tmp_path / "src"
+    (src / "a2a14_smoke").mkdir(parents=True)
+    (src / "app.py").write_text("app = None\n")
+    (src / "requirements.txt").write_text("./a2a14_smoke/x.whl\n")
+    (src / "a2a14_smoke" / "x.whl").write_text("wheel")
+
+    service = object.__new__(VeFaaS)
+    service.find_app_id_by_name = Mock(return_value="application-id")
+    service._get_application_status = Mock(
+        return_value=(
+            "deploy_success",
+            {
+                "Result": {
+                    "CloudResource": '{"framework":{"function":'
+                    '{"Id":"function-id","Name":"studio-app-fn"}}}'
+                }
+            },
+        )
+    )
+    captured: dict[str, object] = {}
+
+    def _capture(**kwargs: object) -> None:
+        uploaded = Path(str(kwargs["path"]))
+        captured["files"] = {
+            path.relative_to(uploaded).as_posix(): path.read_text()
+            for path in uploaded.rglob("*")
+            if path.is_file()
+        }
+
+    service._replace_application_code_bundle = Mock(side_effect=_capture)
+    service._release_application = Mock(return_value="https://studio.example")
+    service.merge_function_envs_and_release = Mock()
+    service._set_function_min_instance = Mock()
+    service.ensure_application_route_methods = Mock()
+
+    def _cookiecutter(*, output_dir: str, extra_context: dict, **_: object) -> None:
+        package = Path(output_dir) / str(extra_context["local_dir_name"])
+        (package / "src").mkdir(parents=True)
+
+    monkeypatch.setattr(
+        "veadk.integrations.ve_faas.ve_faas.formatted_timestamp", lambda: "stamp"
+    )
+    monkeypatch.setattr(
+        "veadk.integrations.ve_faas.ve_faas.tempfile.gettempdir",
+        lambda: str(tmp_path),
+    )
+    monkeypatch.setattr(
+        "veadk.integrations.ve_faas.ve_faas.cookiecutter", _cookiecutter
+    )
+
+    result = service._update_function_code("studio-app", str(src))
+
+    assert result == ("https://studio.example", "application-id", "function-id")
+    files = captured["files"]
+    assert files["app.py"] == "app = None\n"
+    assert files["requirements.txt"] == "./a2a14_smoke/x.whl\n"
+    assert files["a2a14_smoke/x.whl"] == "wheel"
 
 
 def test_vefaas_deploy_updates_existing_application_in_place() -> None:
