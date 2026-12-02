@@ -517,9 +517,20 @@ class Runner(ADKRunner):
             **kwargs,
         )
 
-        self.run_async = MethodType(
-            intercept_new_message(_upload_image_to_tos)(super().run_async), self
+        intercepted_run_async = intercept_new_message(_upload_image_to_tos)(
+            super().run_async
         )
+
+        def _run_async_with_interceptor(self, *args, **kwargs):
+            # ADK 2.14.x's A2A executor calls inspect.signature() on the bound
+            # ``runner.run_async``.  The interceptor wrapper has keyword-only
+            # parameters, which Python's inspect rejects for a bound method
+            # ("invalid method signature").  Expose a positional ``*args``
+            # wrapper so the signature is introspectable while preserving the
+            # interceptor and the underlying keyword-only contract.
+            return intercepted_run_async(self, *args, **kwargs)
+
+        self.run_async = MethodType(_run_async_with_interceptor, self)
 
     async def run(
         self,

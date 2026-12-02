@@ -17,6 +17,7 @@
 from __future__ import annotations
 
 import asyncio
+import inspect
 import json
 from types import SimpleNamespace
 from unittest.mock import AsyncMock, MagicMock, patch
@@ -648,6 +649,17 @@ async def test_auth_processor_updates_task_with_working_state():
 def test_get_agent_card_accepts_empty_url():
     card = get_agent_card(_agent(), "")
     assert [interface.url for interface in card.supported_interfaces] == ["", ""]
+
+
+def test_runner_run_async_signature_is_introspectable():
+    """ADK 2.14.x's A2A executor calls inspect.signature on the bound method."""
+    from veadk import Runner
+
+    runner = Runner(agent=EchoAgent(name="echo"), app_name="app", user_id="u")
+    params = inspect.signature(runner.run_async).parameters
+    assert any(
+        parameter.kind == inspect.Parameter.VAR_KEYWORD for parameter in params.values()
+    )
 
 
 def test_cloud_part_str_returns_text():
