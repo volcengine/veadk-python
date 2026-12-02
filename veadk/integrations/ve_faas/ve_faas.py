@@ -1087,6 +1087,68 @@ class VeFaaS:
             time.sleep(5)
         logger.warning("Function re-release did not settle within timeout.")
 
+    def merge_function_envs_and_release(
+        self, function_id: str, extra_envs: dict
+    ) -> None:
+        """Merge ``extra_envs`` into the function's current env vars and release.
+
+        Unlike :meth:`update_function_envs_and_release`, this preserves the
+        env vars already configured on the function (including
+        platform-provided values such as ``_FAAS_FUNC_ID`` and ``APP_REGION``)
+        instead of replacing the whole list with local ``veadk_environments``.
+        It is idempotent: when the values are already present no update or
+        release is issued.
+
+        Used by :class:`veadk.cloud.cloud_agent_engine.CloudAgentEngine` to
+        inject ``VEADK_A2A_PUBLIC_URL`` after the public endpoint is known.
+        """
+        import time
+
+        from volcenginesdkvefaas import (
+            EnvForUpdateFunctionInput,
+            GetFunctionRequest,
+            GetReleaseStatusRequest,
+            ReleaseRequest,
+            UpdateFunctionRequest,
+        )
+
+        function = self.client.get_function(GetFunctionRequest(id=function_id))
+        environment = {
+            item.key: item.value for item in (getattr(function, "envs", None) or [])
+        }
+        if all(environment.get(key) == value for key, value in extra_envs.items()):
+            logger.debug(
+                "Function %s already has envs %s; skipping release.",
+                function_id,
+                sorted(extra_envs),
+            )
+            return
+
+        environment.update(extra_envs)
+        self.client.update_function(
+            UpdateFunctionRequest(
+                id=function_id,
+                envs=[
+                    EnvForUpdateFunctionInput(key=key, value=value)
+                    for key, value in environment.items()
+                ],
+            )
+        )
+        # revision_number=0 releases the latest revision.
+        self.client.release(ReleaseRequest(function_id=function_id, revision_number=0))
+
+        for _ in range(60):
+            status = self.client.get_release_status(
+                GetReleaseStatusRequest(function_id=function_id)
+            )
+            state = str(getattr(status, "status", "") or "").lower()
+            if "succ" in state or state == "done":
+                return
+            if "fail" in state or "error" in state:
+                raise RuntimeError(f"Function re-release failed: {state}")
+            time.sleep(5)
+        logger.warning("Function re-release did not settle within timeout.")
+
     def deploy(
         self,
         name: str,

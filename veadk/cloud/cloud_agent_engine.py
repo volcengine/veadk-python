@@ -346,6 +346,13 @@ class CloudAgentEngine(BaseModel):
             )
             _ = function_id  # for future use
 
+            # 方案 B：公网地址只有在首次发布后才知道，把它注入函数环境变量
+            # 并重新发布，供 AgentCard 使用。重复部署时该值不变，会跳过更新。
+            self._vefaas_service.merge_function_envs_and_release(
+                function_id=function_id,
+                extra_envs={"VEADK_A2A_PUBLIC_URL": vefaas_application_url},
+            )
+
             veapig_gateway_id, _, veapig_route_id = (
                 self._vefaas_service.get_application_route(app_id=app_id)
             )
@@ -554,6 +561,12 @@ class CloudAgentEngine(BaseModel):
                     application_name=application_name,
                     path=path,
                 )
+            )
+            # The code update preserves the function env list, but an app
+            # created before this feature may not carry the public URL yet.
+            self._vefaas_service.merge_function_envs_and_release(
+                function_id=function_id,
+                extra_envs={"VEADK_A2A_PUBLIC_URL": vefaas_application_url},
             )
 
             return CloudApp(

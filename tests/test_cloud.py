@@ -74,6 +74,49 @@ def test_vefaas_create_function_uses_configured_project() -> None:
     assert request.memory_mb == 2048
 
 
+def test_vefaas_merge_function_envs_preserves_existing_and_releases() -> None:
+    service = VeFaaS(access_key="ak", secret_key="sk")
+    service.client = Mock()
+    service.client.get_function.return_value = SimpleNamespace(
+        envs=[
+            SimpleNamespace(key="_FAAS_FUNC_ID", value="fn-1"),
+            SimpleNamespace(key="APP_REGION", value="cn-beijing"),
+        ]
+    )
+    service.client.get_release_status.return_value = SimpleNamespace(status="Success")
+
+    with patch("time.sleep") as sleep:
+        service.merge_function_envs_and_release(
+            "fn-1", {"VEADK_A2A_PUBLIC_URL": "https://example.com"}
+        )
+
+    request = service.client.update_function.call_args.args[0]
+    envs = {item.key: item.value for item in request.envs}
+    assert envs["_FAAS_FUNC_ID"] == "fn-1"
+    assert envs["APP_REGION"] == "cn-beijing"
+    assert envs["VEADK_A2A_PUBLIC_URL"] == "https://example.com"
+    service.client.release.assert_called_once()
+    sleep.assert_not_called()
+
+
+def test_vefaas_merge_function_envs_skips_when_already_present() -> None:
+    service = VeFaaS(access_key="ak", secret_key="sk")
+    service.client = Mock()
+    service.client.get_function.return_value = SimpleNamespace(
+        envs=[
+            SimpleNamespace(key="VEADK_A2A_PUBLIC_URL", value="https://example.com"),
+            SimpleNamespace(key="APP_REGION", value="cn-beijing"),
+        ]
+    )
+
+    service.merge_function_envs_and_release(
+        "fn-1", {"VEADK_A2A_PUBLIC_URL": "https://example.com"}
+    )
+
+    service.client.update_function.assert_not_called()
+    service.client.release.assert_not_called()
+
+
 @pytest.mark.parametrize("provider", ["volcengine", "byteplus"])
 @pytest.mark.parametrize("existing", [False, True])
 @pytest.mark.parametrize("studio_resources", [False, True])
@@ -109,6 +152,7 @@ def test_cloud_deploy_function_resources(
         )
     )
     service._upload_and_mount_code = Mock()
+    service.merge_function_envs_and_release = Mock()
     service._create_application = Mock(return_value="application-id")
     service._release_application = Mock(return_value="https://studio.example")
     service.ensure_application_route_methods = Mock()
