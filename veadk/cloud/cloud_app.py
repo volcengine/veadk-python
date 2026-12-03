@@ -39,6 +39,11 @@ from veadk.integrations.ve_faas.ve_faas import VeFaaS
 
 logger = get_logger(__name__)
 
+_AGENT_CARD_PATHS = (
+    "/.well-known/agent-card.json",
+    "/.well-known/agent.json",
+)
+
 
 @dataclass
 class CloudPart:
@@ -152,7 +157,11 @@ class CloudApp:
         vefaas_application_name (str): Name of the VeFaaS application. Defaults to "".
         vefaas_endpoint (str): URL for accessing the application. Resolved if not provided.
         vefaas_application_id (str): Unique identifier of the application. Defaults to "".
-        use_agent_card (bool): Flag to resolve endpoint via agent card. Defaults to False.
+        use_agent_card (bool | None): Card resolution mode. ``None`` (default)
+            resolves the card from both well-known paths and lets the SDK pick
+            the best interface (preferring 1.0), falling back to the historical
+            v0.3-only card when no card is served. ``True`` requires a card;
+            ``False`` never fetches one.
         httpx_client (httpx.AsyncClient): Async HTTP client for requests.
 
     Note:
@@ -176,7 +185,7 @@ class CloudApp:
         vefaas_application_name: str = "",
         vefaas_endpoint: str = "",
         vefaas_application_id: str = "",
-        use_agent_card: bool = False,
+        use_agent_card: bool | None = None,
     ):
         """Initializes the CloudApp with VeFaaS application details.
 
@@ -186,7 +195,9 @@ class CloudApp:
             vefaas_application_name (str, optional): Application name for lookup. Defaults to "".
             vefaas_endpoint (str, optional): Direct endpoint URL. Defaults to "".
             vefaas_application_id (str, optional): Application ID for lookup. Defaults to "".
-            use_agent_card (bool): Use agent card to determine invocation URL. Defaults to False.
+            use_agent_card (bool | None): Card resolution mode. ``None`` (default)
+                resolves the card and falls back to the historical v0.3-only
+                card; ``True`` requires a card; ``False`` never fetches one.
 
         Returns:
             None
@@ -207,6 +218,7 @@ class CloudApp:
         self.vefaas_application_id = vefaas_application_id
         self.vefaas_application_name = vefaas_application_name
         self.use_agent_card = use_agent_card
+        self._resolved_card: AgentCard | None = None
 
         # vefaas must be set one of three
         if (
@@ -232,7 +244,7 @@ class CloudApp:
 
         if use_agent_card:
             logger.info(
-                "Use agent card to invoke agent. The agent endpoint will use the `url` in agent card."
+                "Use agent card to invoke agent. The agent endpoint will use the `url` in the agent card."
             )
 
         scheme = httpx.URL(self.vefaas_endpoint).scheme
@@ -335,14 +347,77 @@ class CloudApp:
         )
         return vefaas_application_id
 
+    def _legacy_v0_3_card(self) -> AgentCard:
+        """Return the historical minimal v0.3 card.
+
+        This is the pre-1.4 default-mode card.  It is kept as the fallback so
+        endpoints that do not publish an agent card keep working exactly as
+        before.
+        """
+        return AgentCard(
+            name="cloud_app",
+            description="CloudApp default endpoint",
+            version="1.0.0",
+            supported_interfaces=[
+                AgentInterface(
+                    url=self.vefaas_endpoint,
+                    protocol_binding="JSONRPC",
+                    protocol_version="0.3",
+                )
+            ],
+            capabilities=AgentCapabilities(),
+            default_input_modes=["text"],
+            default_output_modes=["text"],
+            skills=[],
+        )
+
+    async def _resolve_agent_card(self) -> AgentCard | None:
+        """Resolve the agent card from both well-known paths.
+
+        a2a-sdk 1.x publishes ``/.well-known/agent-card.json`` while 0.3.x
+        used ``/.well-known/agent.json``.  Try the current path first, then the
+        legacy one, so a v0.3-only peer is still discovered.  A successful
+        resolution is cached on the instance; failures are not cached so a
+        transient error can recover on the next call.
+        """
+        if self._resolved_card is not None:
+            return self._resolved_card
+
+        resolver = A2ACardResolver(
+            httpx_client=self.httpx_client, base_url=self.vefaas_endpoint
+        )
+        errors: list[str] = []
+        for path in _AGENT_CARD_PATHS:
+            try:
+                card = await resolver.get_agent_card(relative_card_path=path)
+            except Exception as e:  # noqa: BLE001 - fall back to the next path
+                errors.append(f"{path}: {e}")
+                continue
+            self._resolved_card = card
+            return card
+
+        logger.debug(
+            "Agent card resolution failed for %s: %s",
+            self.vefaas_endpoint,
+            errors,
+        )
+        return None
+
     async def _get_a2a_client(self):
         """Constructs an A2A client configured for this cloud app.
 
-        If use_agent_card, resolves the agent card and lets the SDK select the
-        matching interface; otherwise constructs a minimal v0.3-only card and
-        sends ``message/send`` directly to the configured endpoint.  The
-        default mode deliberately does not fetch the card: that was the
-        pre-1.4 behavior and avoids an extra network round-trip.
+        ``use_agent_card`` controls card resolution:
+
+        * ``None`` (default, "auto"): resolve the card from both well-known
+          paths and let the SDK select the best interface.  The SDK prefers
+          1.0, so a dual-stack or 1.0-only peer is reached over 1.0 while a
+          v0.3-only peer is reached over 0.3.  If no card is published, fall
+          back to the historical v0.3-only card so existing deployments keep
+          working.
+        * ``True``: require a card.  Both paths are tried; if neither works a
+          ``ValueError`` is raised.
+        * ``False``: never fetch a card; always use the historical v0.3-only
+          card.
 
         Returns:
             A ready-to-use a2a client.
@@ -352,28 +427,18 @@ class CloudApp:
             the SDK marks it shared and never closes it.  Callers close it via
             :meth:`aclose` or ``async with``.
         """
-        if self.use_agent_card:
-            resolver = A2ACardResolver(
-                httpx_client=self.httpx_client, base_url=self.vefaas_endpoint
-            )
-            card = await resolver.get_agent_card()
+        if self.use_agent_card is False:
+            card = self._legacy_v0_3_card()
         else:
-            card = AgentCard(
-                name="cloud_app",
-                description="CloudApp default endpoint",
-                version="1.0.0",
-                supported_interfaces=[
-                    AgentInterface(
-                        url=self.vefaas_endpoint,
-                        protocol_binding="JSONRPC",
-                        protocol_version="0.3",
+            card = await self._resolve_agent_card()
+            if card is None:
+                if self.use_agent_card is True:
+                    raise ValueError(
+                        "Could not resolve an agent card from "
+                        f"{self.vefaas_endpoint}; set use_agent_card=False to "
+                        "force the legacy v0.3 card."
                     )
-                ],
-                capabilities=AgentCapabilities(),
-                default_input_modes=["text"],
-                default_output_modes=["text"],
-                skills=[],
-            )
+                card = self._legacy_v0_3_card()
 
         return ClientFactory(
             ClientConfig(httpx_client=self.httpx_client, streaming=False)

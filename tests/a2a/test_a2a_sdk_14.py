@@ -116,6 +116,7 @@ def test_get_agent_card_is_dual_stack_by_default():
     assert [i.protocol_version for i in card.supported_interfaces] == ["0.3", "1.0"]
     assert card.supported_interfaces[0].url == "https://example.com"
     assert card.skills[0].id == "0"
+    assert card.capabilities.streaming is True
 
 
 def test_get_agent_card_can_disable_v0_3():
@@ -173,8 +174,14 @@ def test_ve_a2a_server_serves_both_card_paths(monkeypatch):
         short_term_memory=object(),
     )
     client = TestClient(server.build())
-    assert client.get("/.well-known/agent-card.json").status_code == 200
-    assert client.get("/.well-known/agent.json").status_code == 200
+    for path in ("/.well-known/agent-card.json", "/.well-known/agent.json"):
+        response = client.get(path)
+        assert response.status_code == 200
+        payload = response.json()
+        assert payload["capabilities"]["streaming"] is True
+        assert [
+            interface["protocolVersion"] for interface in payload["supportedInterfaces"]
+        ] == ["0.3", "1.0"]
 
 
 def test_ve_a2a_server_can_disable_v0_3(monkeypatch):
@@ -427,58 +434,125 @@ def test_get_message_id_supports_both_api_shapes():
     assert get_message_id(Message(message_id="def")) == "def"
 
 
-@pytest.mark.asyncio
-async def test_cloud_app_default_mode_does_not_fetch_card(monkeypatch):
-    captured = {}
+class _FakeClientFactory:
+    """Capture the card handed to ClientFactory and return a sentinel client."""
 
-    class FakeFactory:
-        def __init__(self, config):
-            self.config = config
+    def __init__(self, config):
+        self.config = config
+        self.captured = None
 
-        def create(self, card):
-            captured["card"] = card
-            return "client"
+    def create(self, card):
+        self.captured = card
+        return "client"
 
-    resolver = MagicMock()
-    resolver.get_agent_card = AsyncMock(side_effect=AssertionError("should not fetch"))
-    monkeypatch.setattr("veadk.cloud.cloud_app.ClientFactory", FakeFactory)
+
+def _patch_card_resolution(monkeypatch, resolver):
+    factory_holder = {}
+
+    def factory(config):
+        factory_holder["factory"] = _FakeClientFactory(config)
+        return factory_holder["factory"]
+
+    monkeypatch.setattr("veadk.cloud.cloud_app.ClientFactory", factory)
     monkeypatch.setattr("veadk.cloud.cloud_app.A2ACardResolver", lambda **kw: resolver)
+    return factory_holder
+
+
+@pytest.mark.asyncio
+async def test_cloud_app_auto_mode_resolves_card_from_new_path(monkeypatch):
+    card = _card()
+    resolver = MagicMock()
+    resolver.get_agent_card = AsyncMock(return_value=card)
+    holder = _patch_card_resolution(monkeypatch, resolver)
 
     app = CloudApp(vefaas_endpoint="http://127.0.0.1:1")
     client = await app._get_a2a_client()
     await app.aclose()
 
     assert client == "client"
-    assert [i.protocol_version for i in captured["card"].supported_interfaces] == [
-        "0.3"
-    ]
+    assert holder["factory"].captured is card
+    resolver.get_agent_card.assert_awaited_once_with(
+        relative_card_path="/.well-known/agent-card.json"
+    )
 
 
 @pytest.mark.asyncio
-async def test_cloud_app_card_mode_fetches_card(monkeypatch):
+async def test_cloud_app_auto_mode_falls_back_to_legacy_card_path(monkeypatch):
     card = _card()
-    captured = {}
-
-    class FakeFactory:
-        def __init__(self, config):
-            self.config = config
-
-        def create(self, resolved_card):
-            captured["card"] = resolved_card
-            return "client"
-
     resolver = MagicMock()
-    resolver.get_agent_card = AsyncMock(return_value=card)
-    monkeypatch.setattr("veadk.cloud.cloud_app.ClientFactory", FakeFactory)
-    monkeypatch.setattr("veadk.cloud.cloud_app.A2ACardResolver", lambda **kw: resolver)
+    resolver.get_agent_card = AsyncMock(side_effect=[RuntimeError("404"), card])
+    holder = _patch_card_resolution(monkeypatch, resolver)
 
-    app = CloudApp(vefaas_endpoint="http://127.0.0.1:1", use_agent_card=True)
+    app = CloudApp(vefaas_endpoint="http://127.0.0.1:1")
     client = await app._get_a2a_client()
     await app.aclose()
 
     assert client == "client"
-    assert captured["card"] is card
+    assert holder["factory"].captured is card
+    assert [
+        call.kwargs["relative_card_path"]
+        for call in resolver.get_agent_card.await_args_list
+    ] == ["/.well-known/agent-card.json", "/.well-known/agent.json"]
+
+
+@pytest.mark.asyncio
+async def test_cloud_app_auto_mode_falls_back_to_synthetic_v0_3_card(monkeypatch):
+    resolver = MagicMock()
+    resolver.get_agent_card = AsyncMock(side_effect=RuntimeError("404"))
+    holder = _patch_card_resolution(monkeypatch, resolver)
+
+    app = CloudApp(vefaas_endpoint="http://127.0.0.1:1")
+    client = await app._get_a2a_client()
+    await app.aclose()
+
+    assert client == "client"
+    assert [
+        interface.protocol_version
+        for interface in holder["factory"].captured.supported_interfaces
+    ] == ["0.3"]
+
+
+@pytest.mark.asyncio
+async def test_cloud_app_auto_mode_caches_resolved_card(monkeypatch):
+    resolver = MagicMock()
+    resolver.get_agent_card = AsyncMock(return_value=_card())
+    _patch_card_resolution(monkeypatch, resolver)
+
+    app = CloudApp(vefaas_endpoint="http://127.0.0.1:1")
+    await app._get_a2a_client()
+    await app._get_a2a_client()
+    await app.aclose()
+
     resolver.get_agent_card.assert_awaited_once()
+
+
+@pytest.mark.asyncio
+async def test_cloud_app_explicit_false_never_fetches_card(monkeypatch):
+    resolver = MagicMock()
+    resolver.get_agent_card = AsyncMock(side_effect=AssertionError("should not fetch"))
+    holder = _patch_card_resolution(monkeypatch, resolver)
+
+    app = CloudApp(vefaas_endpoint="http://127.0.0.1:1", use_agent_card=False)
+    client = await app._get_a2a_client()
+    await app.aclose()
+
+    assert client == "client"
+    assert [
+        interface.protocol_version
+        for interface in holder["factory"].captured.supported_interfaces
+    ] == ["0.3"]
+
+
+@pytest.mark.asyncio
+async def test_cloud_app_card_mode_raises_when_no_card(monkeypatch):
+    resolver = MagicMock()
+    resolver.get_agent_card = AsyncMock(side_effect=RuntimeError("404"))
+    _patch_card_resolution(monkeypatch, resolver)
+
+    app = CloudApp(vefaas_endpoint="http://127.0.0.1:1", use_agent_card=True)
+    with pytest.raises(ValueError, match="Could not resolve an agent card"):
+        await app._get_a2a_client()
+    await app.aclose()
 
 
 @pytest.mark.asyncio

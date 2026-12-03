@@ -57,7 +57,11 @@ def get_agent_card(
 ) -> AgentCard:
     public_url = _normalize_public_url(url)
     agent_provider = AgentProvider(organization=provider, url="")
-    agent_capabilities = AgentCapabilities()
+    # ``VeA2AServer`` always runs ``A2aAgentExecutor``, whose
+    # ``DefaultRequestHandler`` serves ``message/stream`` for both the 0.3 and
+    # 1.0 JSON-RPC bindings.  Advertise it so 1.0 clients that honour the card
+    # do not silently downgrade to non-streaming ``message/send``.
+    agent_capabilities = AgentCapabilities(streaming=True)
     agent_skills = [
         AgentSkill(
             id="0",
