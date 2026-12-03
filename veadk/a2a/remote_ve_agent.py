@@ -236,10 +236,10 @@ class RemoteVeAgent(RemoteA2aAgent):
         super().__init__(
             name=name, agent_card=agent_card_object, httpx_client=client_to_use
         )
-        if tenant:
-            from veadk.a2a.tenant import apply_tenant
-
-            apply_tenant(self._a2a_client, tenant)
+        # ``RemoteA2aAgent`` creates ``_a2a_client`` lazily inside
+        # ``_ensure_resolved``; applying the tenant here would fail because the
+        # client does not exist yet.  ``_ensure_resolved`` below applies it.
+        self._tenant = tenant
 
         # The parent class sets _httpx_client_needs_cleanup based on whether
         # the httpx_client it received was None. Since we always pass a
@@ -256,6 +256,21 @@ class RemoteVeAgent(RemoteA2aAgent):
         # Wrap _run_async_impl with pre-run hook to ensure initialization
         # and authentication logic always executes, even if users override _run_async_impl
         self._wrap_run_async_impl()
+
+    async def _ensure_resolved(self, ctx: Optional[InvocationContext] = None):
+        """Resolve the A2A client, then attach the configured tenant."""
+        client = await super()._ensure_resolved(ctx)
+        if self._tenant:
+            from veadk.a2a.tenant import apply_tenant
+
+            apply_tenant(client, self._tenant)
+        return client
+
+    def _httpx_client(self) -> Optional[httpx.AsyncClient]:
+        """Return the underlying HTTP client, unwrapping a tenant decorator."""
+        transport = getattr(self._a2a_client, "_transport", None)
+        base = getattr(transport, "_base", transport)
+        return getattr(base, "httpx_client", None)
 
     def _wrap_run_async_impl(self) -> None:
         """Wrap _run_async_impl with a decorator that ensures pre-run logic executes.
@@ -343,15 +358,10 @@ class RemoteVeAgent(RemoteA2aAgent):
             )
             return
 
-        # Skip if transport is not available
-        if not hasattr(self._a2a_client, "_transport"):
-            logger.debug(
-                "A2A client transport not available, skipping auth token injection"
-            )
-            return
-
-        # Skip if httpx_client is not available
-        if not hasattr(self._a2a_client._transport, "httpx_client"):
+        # Skip if the underlying HTTP client is not available.  A tenant
+        # decorator wraps the transport, so unwrap ``_base`` first.
+        httpx_client = self._httpx_client()
+        if httpx_client is None:
             logger.debug(
                 "A2A client httpx_client not available, skipping auth token injection"
             )
@@ -374,7 +384,7 @@ class RemoteVeAgent(RemoteA2aAgent):
             )
 
             if tip_credential:
-                self._a2a_client._transport.httpx_client.headers.update(
+                httpx_client.headers.update(
                     {VE_TIP_TOKEN_HEADER: tip_credential.api_key}
                 )
                 logger.debug(
@@ -404,15 +414,15 @@ class RemoteVeAgent(RemoteA2aAgent):
             if self.auth_method == "querystring":
                 # Extract API key
                 api_key = credential.api_key
-                new_params = dict(self._a2a_client._transport.httpx_client.params)
+                new_params = dict(httpx_client.params)
                 new_params.update({"token": api_key})
-                self._a2a_client._transport.httpx_client.params = new_params
+                httpx_client.params = new_params
                 logger.debug(
                     f"Injected auth token via querystring for app={ctx.app_name}, user={ctx.user_id}"
                 )
             else:
                 if headers := generate_headers(credential):
-                    self._a2a_client._transport.httpx_client.headers.update(headers)
+                    httpx_client.headers.update(headers)
                     logger.debug(
                         f"Injected auth token via header for app={ctx.app_name}, user={ctx.user_id}"
                     )

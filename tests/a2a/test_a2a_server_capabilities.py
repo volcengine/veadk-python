@@ -694,6 +694,33 @@ def test_build_stores_with_push_wraps_default_store():
     assert isinstance(stores.push_config_store, DefaultingPushNotificationConfigStore)
 
 
+def test_a2a_stores_initialize_initializes_push_config_store():
+    import asyncio
+
+    from veadk.a2a.stores import A2AStores
+
+    class Initializable:
+        def __init__(self):
+            self.initialized = False
+
+        async def initialize(self):
+            self.initialized = True
+
+    task_store = Initializable()
+    event_stream = Initializable()
+    push_store = Initializable()
+    stores = A2AStores(
+        task_store=task_store,
+        event_stream=event_stream,
+        push_config_store=push_store,
+        engine=object(),
+    )
+    asyncio.run(stores.initialize())
+    assert task_store.initialized is True
+    assert event_stream.initialized is True
+    assert push_store.initialized is True
+
+
 def test_require_auth_without_oidc_config_raises(make_server):
     with pytest.raises(ValueError):
         make_server(A2AServerConfig(require_auth=True)).build()
@@ -729,6 +756,60 @@ def test_defaulting_store_delegates_reads_and_deletes():
         assert len(await store.get_info("t-1", context)) == 1
         await store.delete_info("t-1", context)
         assert await store.get_info("t-1", context) == []
+
+    asyncio.run(run())
+
+
+def test_defaulting_store_forwards_initialize():
+    import asyncio
+
+    from veadk.a2a.push import DefaultingPushNotificationConfigStore
+
+    class Inner:
+        initialized = False
+
+        async def initialize(self):
+            self.initialized = True
+
+    inner = Inner()
+    store = DefaultingPushNotificationConfigStore(inner, "https://default")
+    asyncio.run(store.initialize())
+    assert inner.initialized is True
+
+
+def test_owner_scoped_store_filters_tenant_before_pagination():
+    import asyncio
+
+    from a2a.server.context import ServerCallContext
+    from a2a.types import ListTasksRequest, Task, TaskState, TaskStatus
+
+    resolve = make_owner_resolver("x-a2a-tenant")
+    store = OwnerScopedInMemoryTaskStore(resolve)
+    tenant_a = ServerCallContext(user=A2AUser({"sub": "alice"}), tenant="a")
+    tenant_b = ServerCallContext(user=A2AUser({"sub": "alice"}), tenant="b")
+
+    async def run():
+        for index in range(60):
+            await store.save(
+                Task(
+                    id=f"b-{index}",
+                    context_id="c",
+                    status=TaskStatus(state=TaskState.TASK_STATE_COMPLETED),
+                ),
+                tenant_b,
+            )
+        await store.save(
+            Task(
+                id="a-1",
+                context_id="c",
+                status=TaskStatus(state=TaskState.TASK_STATE_COMPLETED),
+            ),
+            tenant_a,
+        )
+
+        page = await store.list(ListTasksRequest(page_size=10), tenant_a)
+        assert [task.id for task in page.tasks] == ["a-1"]
+        assert page.next_page_token == ""
 
     asyncio.run(run())
 
@@ -796,10 +877,8 @@ def test_apply_tenant_requires_transport():
         apply_tenant(object(), "tenant-a")
 
 
-def test_remote_ve_agent_applies_tenant(monkeypatch):
-    import veadk.a2a.remote_ve_agent as module
-
-    card = {
+def _remote_card():
+    return {
         "name": "remote",
         "description": "remote",
         "version": "1.0.0",
@@ -815,10 +894,17 @@ def test_remote_ve_agent_applies_tenant(monkeypatch):
             }
         ],
     }
+
+
+def test_remote_ve_agent_applies_tenant(monkeypatch):
+    import asyncio
+
+    import veadk.a2a.remote_ve_agent as module
+
     monkeypatch.setattr(
         module.requests,
         "get",
-        lambda *args, **kwargs: SimpleNamespace(json=lambda: card),
+        lambda *args, **kwargs: SimpleNamespace(json=lambda: _remote_card()),
     )
 
     class FakeParent:
@@ -826,10 +912,113 @@ def test_remote_ve_agent_applies_tenant(monkeypatch):
             self._a2a_client = SimpleNamespace(_transport=object())
 
     monkeypatch.setattr(module.RemoteA2aAgent, "__init__", FakeParent.__init__)
+
+    async def fake_resolved(self, ctx=None):
+        return self._a2a_client
+
+    monkeypatch.setattr(module.RemoteA2aAgent, "_ensure_resolved", fake_resolved)
     agent = module.RemoteVeAgent(
         name="remote", url="https://example.com", tenant="tenant-a"
     )
-    assert agent._a2a_client._transport._tenant == "tenant-a"
+    client = asyncio.run(agent._ensure_resolved())
+    assert client._transport._tenant == "tenant-a"
+
+
+def test_remote_ve_agent_tenant_constructs_before_client_exists(monkeypatch):
+    import veadk.a2a.remote_ve_agent as module
+
+    monkeypatch.setattr(
+        module.requests,
+        "get",
+        lambda *args, **kwargs: SimpleNamespace(json=lambda: _remote_card()),
+    )
+
+    class LazyParent:
+        def __init__(self, **kwargs):
+            # ADK leaves the client None until _ensure_resolved runs.
+            self._a2a_client = None
+
+    monkeypatch.setattr(module.RemoteA2aAgent, "__init__", LazyParent.__init__)
+    agent = module.RemoteVeAgent(
+        name="remote", url="https://example.com", tenant="tenant-a"
+    )
+    assert agent._tenant == "tenant-a"
+    assert agent._a2a_client is None
+
+
+def test_remote_ve_agent_httpx_client_unwraps_tenant_decorator(monkeypatch):
+    import httpx
+    from a2a.client.transports.tenant_decorator import TenantTransportDecorator
+
+    import veadk.a2a.remote_ve_agent as module
+
+    monkeypatch.setattr(
+        module.requests,
+        "get",
+        lambda *args, **kwargs: SimpleNamespace(json=lambda: _remote_card()),
+    )
+    httpx_client = httpx.AsyncClient()
+
+    class FakeParent:
+        def __init__(self, **kwargs):
+            self._a2a_client = SimpleNamespace(
+                _transport=TenantTransportDecorator(
+                    SimpleNamespace(httpx_client=httpx_client), "tenant-a"
+                )
+            )
+
+    monkeypatch.setattr(module.RemoteA2aAgent, "__init__", FakeParent.__init__)
+    agent = module.RemoteVeAgent(name="remote", url="https://example.com")
+    assert agent._httpx_client() is httpx_client
+
+
+def test_inject_auth_token_works_through_tenant_decorator(monkeypatch):
+    import asyncio
+
+    import httpx
+    from a2a.client.transports.tenant_decorator import TenantTransportDecorator
+
+    import veadk.a2a.remote_ve_agent as module
+
+    monkeypatch.setattr(
+        module.requests,
+        "get",
+        lambda *args, **kwargs: SimpleNamespace(json=lambda: _remote_card()),
+    )
+
+    class FakeClient:
+        def __init__(self):
+            self.httpx_client = httpx.AsyncClient()
+            self._transport = TenantTransportDecorator(
+                SimpleNamespace(httpx_client=self.httpx_client), "tenant-a"
+            )
+
+    monkeypatch.setattr(module, "BaseClient", FakeClient)
+    monkeypatch.setattr(
+        "google.adk.agents.callback_context.CallbackContext",
+        lambda ctx: SimpleNamespace(ctx=ctx),
+    )
+
+    class LazyParent:
+        def __init__(self, **kwargs):
+            self._a2a_client = FakeClient()
+
+    monkeypatch.setattr(module.RemoteA2aAgent, "__init__", LazyParent.__init__)
+    agent = module.RemoteVeAgent(name="remote", url="https://example.com")
+
+    tip = SimpleNamespace(api_key="tip-token")
+    credential_service = SimpleNamespace(
+        load_credential=__import__("unittest.mock", fromlist=["AsyncMock"]).AsyncMock(
+            side_effect=[tip, None]
+        )
+    )
+    ctx = SimpleNamespace(credential_service=credential_service)
+
+    asyncio.run(agent._inject_auth_token(ctx))
+    assert (
+        agent._a2a_client.httpx_client.headers[module.VE_TIP_TOKEN_HEADER]
+        == "tip-token"
+    )
 
 
 def test_cloud_app_applies_tenant(monkeypatch):

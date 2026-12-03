@@ -73,6 +73,12 @@ class DefaultingPushNotificationConfigStore(PushNotificationConfigStore):
         self._default_url = default_url
         self._token = token
 
+    async def initialize(self) -> None:
+        """Initialize the wrapped store when it supports initialization."""
+        initializer = getattr(self._inner, "initialize", None)
+        if initializer is not None:
+            await initializer()
+
     async def set_info(
         self,
         task_id: str,

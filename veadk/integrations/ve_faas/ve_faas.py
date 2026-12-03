@@ -60,6 +60,11 @@ from veadk.version import VERSION
 
 logger = get_logger(__name__)
 
+# The FaaS template validates ``VEADK_A2A_PUBLIC_URL`` at import time, but the
+# real public URL is only known after a release.  Update paths seed this
+# placeholder so a pre-existing app without the env can boot the new bundle.
+PENDING_PUBLIC_URL = "http://veadk-a2a-public-url-pending.invalid"
+
 _LARGE_CODE_BUNDLE_BYTES = 64 * 1024 * 1024
 _STANDARD_CODE_UPLOAD_TIMEOUT_SECONDS = 300
 _LARGE_CODE_UPLOAD_TIMEOUT_SECONDS = 1800
@@ -654,6 +659,19 @@ class VeFaaS:
                 )
         return all_items
 
+    def _ensure_public_url_env(self, function_id: str) -> None:
+        """Seed ``VEADK_A2A_PUBLIC_URL`` before releasing a new code bundle.
+
+        ``merge_function_envs_and_release`` is idempotent: when the env is
+        already present it skips the update and the release.  For an app
+        created before this env existed, it sets a syntactically valid
+        placeholder and releases once so the new code can boot.
+        """
+        self.merge_function_envs_and_release(
+            function_id=function_id,
+            extra_envs={"VEADK_A2A_PUBLIC_URL": PENDING_PUBLIC_URL},
+        )
+
     def update_application_code_bundle(
         self,
         *,
@@ -698,6 +716,10 @@ class VeFaaS:
             cpu_milli=cpu_milli,
             memory_mb=memory_mb,
         )
+        # The template validates VEADK_A2A_PUBLIC_URL at import time.  An app
+        # created before this env existed has no value, so the first release
+        # of the new code would crash before the real URL can be merged.
+        self._ensure_public_url_env(function_id)
         url = self._release_application(application_id)
         self._set_function_min_instance(function_id, max_instance=max_instance)
         if disable_gateway_cors:
@@ -885,6 +907,7 @@ class VeFaaS:
             logger.info(
                 f"VeFaaS function {function_name} with ID {function_id} updated."
             )
+            self._ensure_public_url_env(function_id)
             url = self._release_application(app_id)
             self._set_function_min_instance(function_id)
             self.ensure_application_route_methods(app_id)
@@ -1285,7 +1308,7 @@ class VeFaaS:
             # the real public URL is only known after the first release.  Seed
             # a syntactically valid placeholder so the first release can boot,
             # then replace it with the real URL and release again below.
-            pending_public_url = "http://veadk-a2a-public-url-pending.invalid"
+            pending_public_url = PENDING_PUBLIC_URL
             function_name, function_id = self._create_function(
                 function_name,
                 path,

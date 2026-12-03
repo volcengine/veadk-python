@@ -34,5 +34,9 @@ def apply_tenant(client: T, tenant: str) -> T:
     transport = getattr(client, "_transport", None)
     if transport is None:
         raise ValueError("The A2A client does not expose a transport to decorate")
-    client._transport = TenantTransportDecorator(transport, tenant)  # noqa: SLF001
+    # Unwrap any previous decorator so repeated resolution does not nest
+    # decorators (the shared client is cached and ``_ensure_resolved`` runs
+    # for every invocation).
+    base = getattr(transport, "_base", transport)
+    client._transport = TenantTransportDecorator(base, tenant)  # noqa: SLF001
     return client

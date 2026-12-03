@@ -31,7 +31,7 @@ os.environ["VOLCENGINE_SECRET_KEY"] = "test_secret_key"
 from veadk.cloud.cloud_agent_engine import CloudAgentEngine
 from veadk.integrations.ve_apig.ve_apig import APIGateway
 from veadk.integrations.ve_code_pipeline.ve_code_pipeline import VeCodePipeline
-from veadk.integrations.ve_faas.ve_faas import VeFaaS
+from veadk.integrations.ve_faas.ve_faas import PENDING_PUBLIC_URL, VeFaaS
 from veadk.utils.cloud_provider import (
     CloudProvider,
     agentkit_openapi_base,
@@ -468,6 +468,82 @@ def test_vefaas_update_code_warns_without_requirements(
         service._update_function_code("studio-app", str(project))
 
     assert "No requirements.txt found" in caplog.text
+
+
+def test_vefaas_update_code_seeds_public_url_before_release(
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path,
+) -> None:
+    project = tmp_path / "agent"
+    project.mkdir()
+    (project / "requirements.txt").write_text("requests\n")
+    service = object.__new__(VeFaaS)
+    service.find_app_id_by_name = Mock(return_value="application-id")
+    service._get_application_status = Mock(
+        return_value=(
+            "deploy_success",
+            {
+                "Result": {
+                    "CloudResource": (
+                        '{"framework":{"function":{"Name":"studio-app-fn",'
+                        '"Id":"function-id"}}}'
+                    )
+                }
+            },
+        )
+    )
+    service._replace_application_code_bundle = Mock()
+    service._release_application = Mock(return_value="https://studio.example")
+    order: list[str] = []
+    service.merge_function_envs_and_release = Mock(
+        side_effect=lambda **kwargs: order.append(
+            kwargs["extra_envs"]["VEADK_A2A_PUBLIC_URL"]
+        )
+    )
+    service._set_function_min_instance = Mock()
+    service.ensure_application_route_methods = Mock()
+
+    def _cookiecutter(*, output_dir: str, extra_context: dict, **_: object) -> None:
+        package = Path(output_dir) / str(extra_context["local_dir_name"])
+        (package / "src" / "agent").mkdir(parents=True)
+
+    monkeypatch.setattr(
+        "veadk.integrations.ve_faas.ve_faas.formatted_timestamp", lambda: "stamp"
+    )
+    monkeypatch.setattr(
+        "veadk.integrations.ve_faas.ve_faas.tempfile.gettempdir",
+        lambda: str(tmp_path),
+    )
+    monkeypatch.setattr(
+        "veadk.integrations.ve_faas.ve_faas.cookiecutter", _cookiecutter
+    )
+
+    service._update_function_code("studio-app", str(project))
+
+    assert order == [PENDING_PUBLIC_URL, "https://studio.example"]
+
+
+def test_vefaas_update_bundle_seeds_public_url_before_release() -> None:
+    service = object.__new__(VeFaaS)
+    service._replace_application_code_bundle = Mock()
+    service._release_application = Mock(return_value="https://studio.example")
+    order: list[str] = []
+    service.merge_function_envs_and_release = Mock(
+        side_effect=lambda **kwargs: order.append(
+            kwargs["extra_envs"]["VEADK_A2A_PUBLIC_URL"]
+        )
+    )
+    service._set_function_min_instance = Mock()
+    service.ensure_application_route_methods = Mock()
+
+    result = service.update_application_code_bundle(
+        application_id="application-id",
+        function_id="function-id",
+        path=".",
+    )
+
+    assert result == "https://studio.example"
+    assert order == [PENDING_PUBLIC_URL]
 
 
 def test_vefaas_deploy_updates_existing_application_in_place() -> None:

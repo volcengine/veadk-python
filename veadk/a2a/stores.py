@@ -114,7 +114,11 @@ class OwnerScopedInMemoryTaskStore(TaskStore):
     """
 
     def __init__(self, owner_resolver: OwnerResolver) -> None:
-        self._inner = InMemoryTaskStore()
+        # The inner store must use the same tenant-aware resolver so it
+        # filters by owner *before* paginating.  Filtering after pagination
+        # would return an empty first page (with a next-page token) when the
+        # caller has more than ``page_size`` tasks in another tenant.
+        self._inner = InMemoryTaskStore(owner_resolver=owner_resolver)
         self._owners: dict[str, str] = {}
         self._owner_resolver = owner_resolver
 
@@ -144,16 +148,8 @@ class OwnerScopedInMemoryTaskStore(TaskStore):
         params: ListTasksRequest,
         context: ServerCallContext | None = None,
     ) -> ListTasksResponse:
-        owner = self._owner(context)
-        response = await self._inner.list(params, self._context(context))
-        owned = [
-            task for task in response.tasks if self._owners.get(task.id, owner) == owner
-        ]
-        result = ListTasksResponse()
-        result.CopyFrom(response)
-        del result.tasks[:]
-        result.tasks.extend(owned)
-        return result
+        # The inner store already scopes and paginates by owner.
+        return await self._inner.list(params, self._context(context))
 
     async def delete(
         self, task_id: str, context: ServerCallContext | None = None
