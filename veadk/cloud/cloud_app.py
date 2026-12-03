@@ -186,6 +186,7 @@ class CloudApp:
         vefaas_endpoint: str = "",
         vefaas_application_id: str = "",
         use_agent_card: bool | None = None,
+        tenant: str = "",
     ):
         """Initializes the CloudApp with VeFaaS application details.
 
@@ -198,6 +199,8 @@ class CloudApp:
             use_agent_card (bool | None): Card resolution mode. ``None`` (default)
                 resolves the card and falls back to the historical v0.3-only
                 card; ``True`` requires a card; ``False`` never fetches one.
+            tenant (str): Optional A2A tenant identifier attached to every
+                request. Empty (default) sends no tenant.
 
         Returns:
             None
@@ -218,6 +221,7 @@ class CloudApp:
         self.vefaas_application_id = vefaas_application_id
         self.vefaas_application_name = vefaas_application_name
         self.use_agent_card = use_agent_card
+        self.tenant = tenant
         self._resolved_card: AgentCard | None = None
 
         # vefaas must be set one of three
@@ -440,9 +444,14 @@ class CloudApp:
                     )
                 card = self._legacy_v0_3_card()
 
-        return ClientFactory(
+        client = ClientFactory(
             ClientConfig(httpx_client=self.httpx_client, streaming=False)
         ).create(card)
+        if self.tenant:
+            from veadk.a2a.tenant import apply_tenant
+
+            client = apply_tenant(client, self.tenant)
+        return client
 
     def update_self(
         self,

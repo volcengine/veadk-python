@@ -156,7 +156,18 @@ class RemoteVeAgent(RemoteA2aAgent):
         auth_token: Optional[str] = None,
         auth_method: Literal["header", "querystring"] | None = None,
         httpx_client: Optional[httpx.AsyncClient] = None,
+        tenant: str = "",
     ):
+        """Initialize the remote VeADK agent.
+
+        Args:
+            name: Unique name for this agent instance.
+            url: Base URL of the remote agent.
+            auth_token: Optional static bearer token.
+            auth_method: How to attach ``auth_token``.
+            httpx_client: Optional pre-configured HTTP client.
+            tenant: Optional A2A tenant identifier attached to every request.
+        """
         # Determine the effective URL for the agent and handle conflicts.
         effective_url = url
         if httpx_client and httpx_client.base_url:
@@ -225,6 +236,10 @@ class RemoteVeAgent(RemoteA2aAgent):
         super().__init__(
             name=name, agent_card=agent_card_object, httpx_client=client_to_use
         )
+        if tenant:
+            from veadk.a2a.tenant import apply_tenant
+
+            apply_tenant(self._a2a_client, tenant)
 
         # The parent class sets _httpx_client_needs_cleanup based on whether
         # the httpx_client it received was None. Since we always pass a

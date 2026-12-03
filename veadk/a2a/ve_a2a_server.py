@@ -13,21 +13,29 @@
 # limitations under the License.
 
 import os
-from dataclasses import dataclass
+from contextlib import asynccontextmanager
 
 from a2a.server.request_handlers import DefaultRequestHandler
 from a2a.server.routes import (
     add_a2a_routes_to_fastapi,
     create_agent_card_routes,
     create_jsonrpc_routes,
+    create_rest_routes,
 )
-from a2a.server.tasks import InMemoryTaskStore
+from a2a.types import AgentCard, AgentSkill
+from a2a.utils.errors import UnsupportedOperationError
 from fastapi import FastAPI
 
 from veadk import Agent
 from veadk.a2a.agent_card import get_agent_card
-from veadk.runner import Runner
+from veadk.a2a.config import A2AServerConfig
+from veadk.a2a.plugins import build_plugin_manager
+from veadk.a2a.push import build_push_sender
+from veadk.a2a.security import A2AAuthMiddleware, BearerJWTVerifier
+from veadk.a2a.signing import build_agent_card_signer
+from veadk.a2a.stores import VeServerCallContextBuilder, build_stores
 from veadk.memory.short_term_memory import ShortTermMemory
+from veadk.runner import Runner
 from veadk.utils.logger import get_logger
 
 from google.adk.a2a.executor.a2a_agent_executor import A2aAgentExecutor
@@ -37,20 +45,14 @@ from google.adk.auth.credential_service.base_credential_service import (
 
 logger = get_logger(__name__)
 
+_PUBLIC_PATHS = (
+    "/docs",
+    "/redoc",
+    "/openapi.json",
+    "/healthz",
+)
 
-@dataclass
-class A2AServerConfig:
-    """Configuration for the veadk A2A server.
-
-    ``compat_v0_3`` keeps the legacy JSON-RPC methods and the historical
-    ``/.well-known/agent.json`` card path enabled.  ``docs_enabled`` registers
-    the A2A routes through ``add_a2a_routes_to_fastapi`` so they appear in the
-    generated OpenAPI schema; it is opt-in and does not change runtime RPC
-    behavior.
-    """
-
-    compat_v0_3: bool = True
-    docs_enabled: bool = False
+__all__ = ["A2AServerConfig", "VeA2AServer", "init_app"]
 
 
 def _resolve_public_url(server_url: str) -> str:
@@ -91,11 +93,24 @@ class VeA2AServer:
         config: A2AServerConfig | None = None,
     ):
         self.config = config or A2AServerConfig()
+        self.stores = build_stores(self.config)
+        self.plugins = build_plugin_manager(self.config)
+        self.push_sender = build_push_sender(
+            self.config, self.stores.push_config_store, self.plugins
+        )
+        self.signer = build_agent_card_signer(self.config.signing)
         self.agent_card = get_agent_card(
             agent,
             _resolve_public_url(url),
             compat_v0_3=self.config.compat_v0_3,
+            push_notifications=self.config.push_enabled,
+            extensions=self.config.extensions,
+            extended_card=bool(self.config.extended_card_skills),
+            security_schemes=self.config.security_schemes,
+            security_requirements=self.config.security_requirements,
+            signer=self.signer,
         )
+        self.extended_agent_card = self._build_extended_card()
 
         self.agent_executor = A2aAgentExecutor(
             runner=Runner(
@@ -106,13 +121,59 @@ class VeA2AServer:
             )
         )
 
-        self.task_store = InMemoryTaskStore()
+        self.task_store = self.stores.task_store
 
         self.request_handler = DefaultRequestHandler(
             agent_executor=self.agent_executor,
-            task_store=self.task_store,
+            task_store=self.stores.task_store,
             agent_card=self.agent_card,
+            push_config_store=self.stores.push_config_store,
+            push_sender=self.push_sender,
+            extended_agent_card=self.extended_agent_card,
+            extended_card_modifier=self._extended_card_modifier,
+            validate_input_modes=self.config.validate_input_modes,
+            event_stream=self.stores.event_stream,
+            plugins=self.plugins,
+            validate_required_extensions=self.config.validate_required_extensions,
         )
+
+    def _build_extended_card(self) -> AgentCard | None:
+        if not self.config.extended_card_skills:
+            return None
+        extended = AgentCard()
+        extended.CopyFrom(self.agent_card)
+        extended.capabilities.extended_agent_card = True
+        # The base signature does not cover the extra skills, so re-sign the
+        # extended card instead of inheriting an invalid signature.
+        del extended.signatures[:]
+        for skill in self.config.extended_card_skills:
+            extended.skills.append(
+                skill if isinstance(skill, AgentSkill) else AgentSkill(**skill)
+            )
+        if self.signer is not None:
+            extended = self.signer(extended)
+        return extended
+
+    @staticmethod
+    async def _extended_card_modifier(card: AgentCard, context) -> AgentCard:
+        if not context.user.is_authenticated:
+            raise UnsupportedOperationError(
+                message="Authentication required for the extended AgentCard"
+            )
+        return card
+
+    @asynccontextmanager
+    async def _lifespan(self, _app: FastAPI):
+        await self.stores.initialize()
+        try:
+            yield
+        finally:
+            await self.request_handler.aclose()
+            if self.push_sender is not None:
+                client = getattr(self.push_sender, "_client", None)
+                if client is not None:
+                    await client.aclose()
+            await self.stores.close()
 
     def build(self) -> FastAPI:
         card_routes = [*create_agent_card_routes(self.agent_card)]
@@ -125,22 +186,52 @@ class VeA2AServer:
                     card_url="/.well-known/agent.json",
                 )
             )
+        context_builder = VeServerCallContextBuilder(self.config.tenant_header)
         rpc_routes = create_jsonrpc_routes(
             self.request_handler,
             rpc_url="/",
             enable_v0_3_compat=self.config.compat_v0_3,
+            context_builder=context_builder,
         )
+        rest_routes = []
+        if self.config.rest_enabled:
+            rest_routes = create_rest_routes(
+                self.request_handler,
+                context_builder=context_builder,
+                # REST is a 1.0 binding. The v0.3 REST adapter reuses the same
+                # ``/v1/...`` paths and would shadow the 1.0 routes, so v0.3
+                # peers keep using the JSON-RPC endpoint.
+                enable_v0_3_compat=False,
+                path_prefix=self.config.rest_path_prefix,
+            )
 
         if self.config.docs_enabled:
-            app = FastAPI()
+            app = FastAPI(lifespan=self._lifespan)
             add_a2a_routes_to_fastapi(
                 app,
                 agent_card_routes=card_routes,
                 jsonrpc_routes=rpc_routes,
+                rest_routes=rest_routes,
             )
-            return app
+        else:
+            app = FastAPI(
+                routes=[*card_routes, *rpc_routes, *rest_routes],
+                lifespan=self._lifespan,
+            )
 
-        return FastAPI(routes=[*card_routes, *rpc_routes])
+        if self.config.require_auth:
+            if not self.config.oidc_issuer or not self.config.oidc_jwks_uri:
+                raise ValueError("require_auth needs oidc_issuer and oidc_jwks_uri")
+            app.add_middleware(
+                A2AAuthMiddleware,
+                verifier=BearerJWTVerifier(
+                    issuer=self.config.oidc_issuer,
+                    jwks_uri=self.config.oidc_jwks_uri,
+                    audience=self.config.oidc_audience,
+                ),
+                public_paths=_PUBLIC_PATHS,
+            )
+        return app
 
 
 def init_app(

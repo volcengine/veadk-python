@@ -15,12 +15,17 @@
 from a2a.types import (
     AgentCapabilities,
     AgentCard,
+    AgentExtension,
     AgentInterface,
     AgentProvider,
     AgentSkill,
 )
 
 from veadk import Agent
+from veadk.a2a.config import (
+    A2ASecurityScheme,
+    security_requirements_to_proto,
+)
 from veadk.utils.logger import get_logger
 from veadk.version import VERSION
 
@@ -54,6 +59,13 @@ def get_agent_card(
     version: str = VERSION,
     provider: str = "veadk",
     compat_v0_3: bool = True,
+    *,
+    push_notifications: bool = False,
+    extensions: tuple[str, ...] = (),
+    extended_card: bool = False,
+    security_schemes: tuple[A2ASecurityScheme, ...] = (),
+    security_requirements: tuple[dict[str, tuple[str, ...]], ...] = (),
+    signer=None,
 ) -> AgentCard:
     public_url = _normalize_public_url(url)
     agent_provider = AgentProvider(organization=provider, url="")
@@ -61,7 +73,20 @@ def get_agent_card(
     # ``DefaultRequestHandler`` serves ``message/stream`` for both the 0.3 and
     # 1.0 JSON-RPC bindings.  Advertise it so 1.0 clients that honour the card
     # do not silently downgrade to non-streaming ``message/send``.
-    agent_capabilities = AgentCapabilities(streaming=True)
+    agent_capabilities = AgentCapabilities(
+        streaming=True,
+        push_notifications=push_notifications,
+        extended_agent_card=extended_card,
+        extensions=[
+            AgentExtension(
+                uri=uri,
+                description="VeADK A2A extension",
+                required=True,
+                params={},
+            )
+            for uri in extensions
+        ],
+    )
     agent_skills = [
         AgentSkill(
             id="0",
@@ -99,5 +124,11 @@ def get_agent_card(
         skills=agent_skills,
         supported_interfaces=supported_interfaces,
         version=version,
+        security_schemes={
+            scheme.scheme_id: scheme.to_proto() for scheme in security_schemes
+        },
+        security_requirements=security_requirements_to_proto(security_requirements),
     )
+    if signer is not None:
+        agent_card = signer(agent_card)
     return agent_card
