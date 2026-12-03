@@ -167,6 +167,15 @@ class KmsAgentCardSigner:
             )
         )
         signature = base64.b64decode(response.signature or "")
+        if self._config.kms_algorithm.upper().startswith("ECDSA"):
+            # KMS returns an ASN.1 DER ``SEQUENCE(r, s)``.  JWS ES256 expects
+            # the fixed-width ``r || s`` concatenation, so convert it.
+            from cryptography.hazmat.primitives.asymmetric.utils import (
+                decode_dss_signature,
+            )
+
+            r, s = decode_dss_signature(signature)
+            signature = r.to_bytes(32, "big") + s.to_bytes(32, "big")
         return base64.urlsafe_b64encode(signature).rstrip(b"=").decode("ascii")
 
     def __call__(self, card: AgentCard) -> AgentCard:

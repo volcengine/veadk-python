@@ -532,7 +532,15 @@ def test_local_signer_requires_private_key():
         LocalAgentCardSigner(A2ASigningConfig())
 
 
-def test_kms_sign_method_encodes_message_and_signature(monkeypatch):
+def test_kms_sign_encodes_request_and_converts_der_to_jws_raw(monkeypatch):
+    import base64
+
+    from cryptography.hazmat.primitives import hashes
+    from cryptography.hazmat.primitives.asymmetric import ec
+    from cryptography.hazmat.primitives.asymmetric.utils import (
+        encode_dss_signature,
+    )
+
     signer = KmsAgentCardSigner(
         A2ASigningConfig(
             provider="kms",
@@ -542,9 +550,12 @@ def test_kms_sign_method_encodes_message_and_signature(monkeypatch):
             secret_key="sk",
         )
     )
+    key = ec.generate_private_key(ec.SECP256R1())
+    der = key.sign(b"signing-input", ec.ECDSA(hashes.SHA256()))
+    assert der[0] == 0x30  # ASN.1 SEQUENCE
 
     class FakeResponse:
-        signature = "c2ln"
+        signature = base64.b64encode(der).decode("ascii")
 
     captured = {}
 
@@ -553,11 +564,22 @@ def test_kms_sign_method_encodes_message_and_signature(monkeypatch):
         return FakeResponse()
 
     monkeypatch.setattr(signer._api, "asymmetric_sign", fake_asymmetric_sign)
-    signature = signer._sign(b"signing-input")
-    assert signature == "c2ln"
+    encoded = signer._sign(b"signing-input")
     assert captured["request"].key_id == "key-1"
     assert captured["request"].algorithm == "ECDSA_SHA_256"
     assert captured["request"].message_type == "RAW"
+    assert base64.b64decode(captured["request"].message) == b"signing-input"
+    raw = base64.urlsafe_b64decode(encoded + "==")
+    assert len(raw) == 64
+    # The JWS signature must verify as a raw r||s ECDSA signature.
+    key.public_key().verify(
+        encode_dss_signature(
+            int.from_bytes(raw[:32], "big"),
+            int.from_bytes(raw[32:], "big"),
+        ),
+        b"signing-input",
+        ec.ECDSA(hashes.SHA256()),
+    )
 
 
 def test_build_signer_creates_kms_signer():

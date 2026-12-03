@@ -440,12 +440,21 @@ def test_signed_card_verifies_against_tos_jwks():
 
 @requires_kms
 def test_kms_signed_card_verifies():
-    from veadk.a2a.signing import KmsAgentCardSigner
+    import base64
+
+    import volcenginesdkcore
+    import volcenginesdkkms
+    from volcenginesdkkms.models.get_public_key_request import (
+        GetPublicKeyRequest,
+    )
+
+    from veadk.a2a.signing import KmsAgentCardSigner, public_jwk_from_der
 
     signer = KmsAgentCardSigner(
         A2ASigningConfig(
             provider="kms",
             kms_key_id=KMS_KEY_ID,
+            kms_algorithm="ECDSA_SHA_256",
             kid="veadk-kms-kid",
             alg="ES256",
             access_key=os.getenv("VOLCENGINE_ACCESS_KEY", ""),
@@ -459,3 +468,27 @@ def test_kms_signed_card_verifies():
         )
     )
     assert card.signatures
+
+    cfg = volcenginesdkcore.Configuration()
+    cfg.ak = os.getenv("VOLCENGINE_ACCESS_KEY", "")
+    cfg.sk = os.getenv("VOLCENGINE_SECRET_KEY", "")
+    cfg.region = "cn-beijing"
+    cfg.host = "open.volcengineapi.com"
+    api = volcenginesdkkms.KMSApi(
+        api_client=volcenginesdkcore.ApiClient(configuration=cfg)
+    )
+    public_key = api.get_public_key(GetPublicKeyRequest(key_id=KMS_KEY_ID))
+    jwk = public_jwk_from_der(
+        base64.b64decode(public_key.public_key),
+        kid="veadk-kms-kid",
+        alg="ES256",
+    )
+    verifier = create_signature_verifier(
+        key_provider=lambda kid, jku: PyJWK.from_dict(jwk),
+        algorithms=["ES256"],
+    )
+    verifier(card)
+
+    card.name = "tampered"
+    with pytest.raises(InvalidSignaturesError):
+        verifier(card)
