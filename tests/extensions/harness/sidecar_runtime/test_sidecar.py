@@ -14,13 +14,16 @@
 
 from __future__ import annotations
 
+import gc
 import json
 import stat
+import subprocess
 import sys
 import textwrap
 import threading
 import time
 import urllib.request
+import weakref
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from secrets import token_urlsafe
@@ -29,6 +32,7 @@ import pytest
 
 from veadk.extensions.harness.sidecar_runtime.sidecar import (
     _configure_structured_mcp_upstreams,
+    _terminate_process,
     HarnessSidecarError,
     HarnessSidecarRuntimeUnavailable,
     doctor_harness_sidecar,
@@ -745,3 +749,73 @@ def test_discovery_v2_reports_product_activation_state() -> None:
         "model_proxy",
     ]
     assert spec.plan_hash == "sha256:test"
+
+
+def test_stop_closes_process_streams_and_releases_binding_references(
+    fake_runtime: Path,
+) -> None:
+    binding = start_harness_sidecar(_config(fake_runtime))
+    process = binding.process
+    assert process is not None
+    binding_ref = weakref.ref(binding)
+    process_ref = weakref.ref(process)
+
+    binding.stop()
+
+    assert process.stdout is not None and process.stderr is not None
+    assert process.stdout.closed
+    assert process.stderr.closed
+    assert binding.process is None
+    # Stopping twice must stay an idempotent no-op.
+    binding.stop()
+
+    del binding
+    del process
+    gc.collect()
+    # The atexit callback must not keep the binding, Popen, or pipes alive.
+    assert binding_ref() is None
+    assert process_ref() is None
+
+
+@pytest.mark.skipif(
+    not sys.platform.startswith("linux"),
+    reason="/proc/self/fd is Linux-specific",
+)
+def test_repeated_start_stop_returns_file_descriptors_to_baseline(
+    fake_runtime: Path,
+) -> None:
+    fd_directory = Path("/proc/self/fd")
+
+    def open_fd_count() -> int:
+        return len(list(fd_directory.iterdir()))
+
+    baseline = open_fd_count()
+    for _ in range(3):
+        binding = start_harness_sidecar(_config(fake_runtime))
+        binding.stop()
+    gc.collect()
+
+    assert open_fd_count() == baseline
+
+
+def test_terminate_process_closes_streams_for_running_and_exited_children() -> None:
+    cases = (
+        [sys.executable, "-c", "import time; time.sleep(30)"],
+        [sys.executable, "-c", "pass"],
+    )
+    for command in cases:
+        process = subprocess.Popen(
+            command,
+            stdin=subprocess.DEVNULL,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE,
+            text=True,
+        )
+        if command[-1] == "pass":
+            process.wait(timeout=5)
+
+        _terminate_process(process)
+
+        assert process.stdout is not None and process.stderr is not None
+        assert process.stdout.closed
+        assert process.stderr.closed

@@ -90,6 +90,7 @@ class SidecarBinding:
     )
     _state_lock: threading.RLock = field(default_factory=threading.RLock, repr=False)
     _monitor_thread: threading.Thread | None = field(default=None, repr=False)
+    _stderr_thread: threading.Thread | None = field(default=None, repr=False)
     _runtime_exit_code: int | None = field(default=None, init=False, repr=False)
     _stopped: bool = field(default=False, init=False, repr=False)
 
@@ -113,13 +114,27 @@ class SidecarBinding:
             if self._stopped:
                 return
             self._stopped = True
-        if self.process is not None and self.process.poll() is None:
-            self.process.terminate()
-            try:
-                self.process.wait(timeout=5)
-            except subprocess.TimeoutExpired:
-                self.process.kill()
-                self.process.wait(timeout=5)
+        process = self.process
+        if process is not None:
+            if process.poll() is None:
+                process.terminate()
+                try:
+                    process.wait(timeout=5)
+                except subprocess.TimeoutExpired:
+                    process.kill()
+                    process.wait(timeout=5)
+            stderr_thread = self._stderr_thread
+            if stderr_thread is not None and stderr_thread.is_alive():
+                # The child has exited and closed its stderr write end; bound the
+                # join in case a grandchild inherited it and keeps the drainer
+                # blocked on read().
+                stderr_thread.join(timeout=2)
+            _close_process_streams(process)
+            self.process = None
+            self._stderr_thread = None
+        # Drop the atexit ownership chain (callback -> binding -> Popen -> pipes)
+        # so stopped bindings and their file descriptors can be reclaimed.
+        atexit.unregister(self.stop)
         if self.config_path is not None:
             self.config_path.unlink(missing_ok=True)
         for relay in self._relays:
@@ -324,6 +339,7 @@ def start_harness_sidecar(
     stderr_lines: list[str] = []
     config_path: Path | None = None
     process: subprocess.Popen[str] | None = None
+    stderr_thread: threading.Thread | None = None
     binding: SidecarBinding | None = None
     try:
         command = _resolve_runtime_command(resolved, runtime_env)
@@ -337,7 +353,7 @@ def start_harness_sidecar(
             env=runtime_env,
             bufsize=1,
         )
-        _drain_stream(process.stderr, stderr_lines)
+        stderr_thread = _drain_stream(process.stderr, stderr_lines)
         line = _read_startup_line(process, resolved.startup_timeout_seconds)
         discovery = json.loads(line)
         if not isinstance(discovery, dict):
@@ -355,6 +371,7 @@ def start_harness_sidecar(
             config_path=config_path,
             stderr_lines=stderr_lines,
             _upstream_relays=upstream_relays,
+            _stderr_thread=stderr_thread,
         )
         binding._configure_failover_relays(runtime_env)
         if apply_env:
@@ -369,7 +386,7 @@ def start_harness_sidecar(
             if config_path is not None:
                 config_path.unlink(missing_ok=True)
             if process is not None:
-                _terminate_process(process)
+                _terminate_process(process, stderr_thread)
             for relay in upstream_relays:
                 relay.close()
         if isinstance(error, HarnessSidecarError):
@@ -611,29 +628,46 @@ def _write_runtime_config(config: HarnessSidecarConfig) -> Path:
     return path
 
 
-def _drain_stream(stream, target: list[str]) -> None:
+def _drain_stream(stream, target: list[str]) -> threading.Thread | None:
     if stream is None:
-        return
+        return None
 
     def drain() -> None:
         for line in stream:
             target.append(line.rstrip())
 
-    threading.Thread(target=drain, name="harness-sidecar-stderr", daemon=True).start()
+    thread = threading.Thread(target=drain, name="harness-sidecar-stderr", daemon=True)
+    thread.start()
+    return thread
 
 
-def _terminate_process(process: subprocess.Popen[str]) -> None:
-    if process.poll() is not None:
-        return
-    process.terminate()
-    try:
-        process.wait(timeout=3)
-    except subprocess.TimeoutExpired:
-        process.kill()
+def _close_process_streams(process: subprocess.Popen[str]) -> None:
+    for stream in (process.stdin, process.stdout, process.stderr):
+        if stream is None:
+            continue
+        try:
+            stream.close()
+        except OSError:
+            pass
+
+
+def _terminate_process(
+    process: subprocess.Popen[str],
+    drain_thread: threading.Thread | None = None,
+) -> None:
+    if process.poll() is None:
+        process.terminate()
         try:
             process.wait(timeout=3)
         except subprocess.TimeoutExpired:
-            pass
+            process.kill()
+            try:
+                process.wait(timeout=3)
+            except subprocess.TimeoutExpired:
+                pass
+    if drain_thread is not None and drain_thread.is_alive():
+        drain_thread.join(timeout=2)
+    _close_process_streams(process)
 
 
 def _read_startup_line(process: subprocess.Popen[str], timeout: float) -> str:
