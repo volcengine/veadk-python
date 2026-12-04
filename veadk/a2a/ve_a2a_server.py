@@ -43,6 +43,7 @@ from veadk.a2a.stores import VeServerCallContextBuilder, build_stores
 from veadk.memory.short_term_memory import ShortTermMemory
 from veadk.runner import Runner
 from veadk.utils.logger import get_logger
+from veadk.version import VERSION
 
 from google.adk.a2a.executor.a2a_agent_executor import A2aAgentExecutor
 from google.adk.auth.credential_service.base_credential_service import (
@@ -122,6 +123,7 @@ class VeA2AServer:
         self.agent_card = get_agent_card(
             agent,
             _resolve_public_url(url),
+            version=self.config.card_version or VERSION,
             compat_v0_3=self.config.compat_v0_3,
             push_notifications=self.config.push_enabled,
             extensions=self.config.extensions,

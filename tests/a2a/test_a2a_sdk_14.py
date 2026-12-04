@@ -212,6 +212,20 @@ def test_ve_a2a_server_standard_card_is_a2a_center_compatible(monkeypatch):
     assert legacy.json()["protocolVersion"] == "0.3"
 
 
+def test_ve_a2a_server_can_override_card_version(monkeypatch):
+    _patch_server_dependencies(monkeypatch)
+    server = VeA2AServer(
+        agent=_agent(),
+        url="https://example.com",
+        app_name="app",
+        short_term_memory=object(),
+        config=A2AServerConfig(card_version="1.2.3"),
+    )
+    client = TestClient(server.build())
+    assert client.get("/.well-known/agent-card.json").json()["version"] == "1.2.3"
+    assert client.get("/.well-known/agent.json").json()["version"] == "1.2.3"
+
+
 def test_ve_a2a_server_can_disable_v0_3(monkeypatch):
     _patch_server_dependencies(monkeypatch)
     server = VeA2AServer(

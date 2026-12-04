@@ -172,6 +172,9 @@ class A2AServerConfig:
       server-side policy checks.
     * ``extensions`` declares (and, with validation on, requires) extensions.
     * ``extended_card_skills`` builds the authenticated extended card.
+    * ``card_version`` overrides the AgentCard version; use a valid semver
+      (for example ``1.0.0``) when the package version is a local/dev build,
+      because AgentKit A2A Center rejects non-semver card versions.
     * ``signing`` signs the AgentCard (local key or KMS).
     * ``security_schemes`` / ``security_requirements`` declare auth metadata.
     * ``oidc_*`` / ``require_auth`` enforce bearer-token authentication.
@@ -183,6 +186,8 @@ class A2AServerConfig:
 
     compat_v0_3: bool = True
     docs_enabled: bool = False
+    # AgentCard version override (must be a valid semantic version)
+    card_version: str | None = None
     # HTTP+JSON transport
     rest_enabled: bool = False
     rest_path_prefix: str = "/v1"
