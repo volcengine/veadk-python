@@ -86,7 +86,7 @@ wheels = [
 
 [[package]]
 name = "agentkit-sdk-python"
-version = "0.9.3"
+version = "0.9.5"
 source = { registry = "https://pypi.org/simple" }
 dependencies = [
     { name = "a2a-sdk" },
@@ -115,9 +115,9 @@ dependencies = [
     { name = "volcengine" },
     { name = "websocket-client" },
 ]
-sdist = { url = "https://files.pythonhosted.org/packages/c5/27/60815e26bdd089f2f88fd5778c5d9a3da13d2f1b06a2dc0f5f6bac2d8488/agentkit_sdk_python-0.9.3.tar.gz", hash = "sha256:36e55d44f2550dca7461c5c0d7d8cba5120dd8b211ab432ef05a068ec8556121", size = 633954, upload-time = "2026-12-03T03:49:06.568Z" }
+sdist = { url = "https://files.pythonhosted.org/packages/eb/0b/75d3aab892d79d62ce07f9e55e72cb2f36e8bcec99ea09bda6bae852b8a8/agentkit_sdk_python-0.9.5.tar.gz", hash = "sha256:5d70e46359e4389468ffb5faa25479a0a96653b5be6509202c52e2b875aae37b", size = 634307, upload-time = "2026-12-04T04:24:30.144Z" }
 wheels = [
-    { url = "https://files.pythonhosted.org/packages/63/4d/835da28f0d4d18d88fb0f897a90c2a1e17e6577b64eca9d98dc81e167c61/agentkit_sdk_python-0.9.3-py3-none-any.whl", hash = "sha256:6c46757666617a09bfa0ad5c574f99f94a361c5769fcf8856dee8f74b2a46917", size = 854551, upload-time = "2026-12-03T03:49:05.015Z" },
+    { url = "https://files.pythonhosted.org/packages/bb/14/67c4aa2e05d75e155e01972de35c5566af403910409343461aa93cef5988/agentkit_sdk_python-0.9.5-py3-none-any.whl", hash = "sha256:878b82d8474b28c5bbaba6d50c8d9cee2d09e37b9febc3f5a377d207940a2eb5", size = 855086, upload-time = "2026-12-04T04:24:28.528Z" },
 ]
 
 [[package]]
@@ -6227,8 +6227,8 @@ requires-dist = [
     { name = "a2a-sdk", extras = ["http-server"], specifier = ">=1.4.0,<1.5.0" },
     { name = "a2ui-agent-sdk", marker = "extra == 'a2ui'", specifier = ">=0.2.1" },
     { name = "agent-pilot-sdk", specifier = "==0.1.2" },
-    { name = "agentkit-sdk-python", specifier = ">=0.9.3" },
-    { name = "agentkit-sdk-python", marker = "extra == 'harness-sidecar'", specifier = ">=0.9.3" },
+    { name = "agentkit-sdk-python", specifier = ">=0.9.5" },
+    { name = "agentkit-sdk-python", marker = "extra == 'harness-sidecar'", specifier = ">=0.9.5" },
     { name = "aiomysql", specifier = "==0.3.2" },
     { name = "anthropic", marker = "extra == 'sandbox'", specifier = ">=0.40.0" },
     { name = "async-timeout", marker = "python_full_version < '3.11'", specifier = ">=5,<6" },

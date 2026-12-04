@@ -55,7 +55,7 @@ dependencies = [
     "python-docx>=1.1.0,<2", # Read and write Word documents in document_parse/doc_generate
     "openpyxl>=3.1.0,<4", # Read and write Excel workbooks in document_parse/doc_generate
     "vikingdb-python-sdk>=0.1.32", # For Viking DB
-    "agentkit-sdk-python>=0.9.3",
+    "agentkit-sdk-python>=0.9.5",
     "websockets>=15,<16", # Stream temporary AgentKit Sandbox conversations
     "openviking-sdk>=0.1.9",
     "python-frontmatter==1.1.0",
@@ -136,7 +136,7 @@ harness = [
     "headroom",
 ]
 harness-sidecar = [
-    "agentkit-sdk-python>=0.9.3",
+    "agentkit-sdk-python>=0.9.5",
 ]
 cli = []
 sandbox = [
