@@ -358,15 +358,22 @@ def test_load_agent_card_passes_through_object():
 def test_to_a2a_serves_dual_stack_card():
     app = to_a2a(EchoAgent(name="echo"), host="127.0.0.1", port=8000)
     with TestClient(app) as client:
-        card = client.get("/.well-known/agent-card.json")
-        assert card.status_code == 200
-        body = card.json()
+        standard = client.get("/.well-known/agent-card.json")
+        assert standard.status_code == 200
+        body = standard.json()
         assert {i["protocolVersion"] for i in body["supportedInterfaces"]} == {
             "0.3",
             "1.0",
         }
         assert body["url"] == "http://127.0.0.1:8000"
-        assert client.get("/.well-known/agent.json").status_code == 200
+
+        # AgentKit A2A Center rejects a card that carries both the legacy
+        # top-level protocolVersion and the 1.x supportedInterfaces.
+        assert "protocolVersion" not in body
+
+        legacy = client.get("/.well-known/agent.json")
+        assert legacy.status_code == 200
+        assert legacy.json()["protocolVersion"] == "0.3"
 
 
 def test_to_a2a_accepts_custom_v0_3_card(tmp_path):

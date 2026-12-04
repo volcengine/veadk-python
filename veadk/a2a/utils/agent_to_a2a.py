@@ -15,6 +15,7 @@
 from __future__ import annotations
 
 import copy
+import hashlib
 import json
 from contextlib import asynccontextmanager
 from pathlib import Path
@@ -22,6 +23,7 @@ from typing import AsyncIterator, Literal, Optional, Union
 
 from a2a.client.card_resolver import parse_agent_card
 from a2a.server.request_handlers import DefaultRequestHandler
+from a2a.server.request_handlers.response_helpers import agent_card_to_dict
 from a2a.server.routes import create_agent_card_routes, create_jsonrpc_routes
 from a2a.server.tasks import InMemoryTaskStore
 from a2a.types import AgentCard, AgentInterface
@@ -38,6 +40,9 @@ from google.adk.memory.in_memory_memory_service import InMemoryMemoryService
 from google.adk.runners import Runner as AdkRunner
 from google.adk.sessions.in_memory_session_service import InMemorySessionService
 from starlette.applications import Starlette
+from starlette.requests import Request
+from starlette.responses import Response
+from starlette.routing import Route
 
 from veadk import Runner
 from veadk.a2a.ve_middlewares import build_a2a_auth_middleware
@@ -49,6 +54,24 @@ logger = get_logger(__name__)
 
 _AGENT_CARD_WELL_KNOWN_PATH = "/.well-known/agent-card.json"
 _PREV_AGENT_CARD_WELL_KNOWN_PATH = "/.well-known/agent.json"
+
+
+def _agent_card_1x_payload(card: AgentCard) -> dict:
+    """Return a 1.x-shaped AgentCard payload accepted by AgentKit A2A Center.
+
+    a2a-sdk's compatibility layer injects a top-level ``protocolVersion`` next
+    to ``supportedInterfaces``. AgentKit A2A Center rejects that combination
+    with ``protocolVersion and supportedInterfaces cannot be used together``.
+    Keep the merged 0.3 card on the legacy path and serve this 1.x payload on
+    the standard card path.
+    """
+    payload = agent_card_to_dict(card)
+    payload.pop("protocolVersion", None)
+    # Keep the legacy ``url`` for clients that do not understand
+    # ``supportedInterfaces`` yet (for example a 1.0-only card).
+    if not payload.get("url") and payload.get("supportedInterfaces"):
+        payload["url"] = payload["supportedInterfaces"][0]["url"]
+    return payload
 
 
 def _load_agent_card(agent_card: Union[AgentCard, str, None]) -> Optional[AgentCard]:
@@ -206,10 +229,25 @@ def to_a2a(
             task_store=task_store,
             agent_card=final_card,
         )
+
+        async def _serve_1x_card(request: Request) -> Response:
+            payload = _agent_card_1x_payload(final_card)
+            body = json.dumps(payload, ensure_ascii=False, separators=(",", ":"))
+            etag = f'"{hashlib.sha256(body.encode("utf-8")).hexdigest()[:32]}"'
+            if request.headers.get("if-none-match") == etag:
+                return Response(status_code=304, headers={"ETag": etag})
+            return Response(
+                content=body,
+                media_type="application/json",
+                headers={"ETag": etag},
+            )
+
         app.routes.extend(
             [
-                *create_agent_card_routes(
-                    final_card, card_url=_AGENT_CARD_WELL_KNOWN_PATH
+                Route(
+                    _AGENT_CARD_WELL_KNOWN_PATH,
+                    endpoint=_serve_1x_card,
+                    methods=["GET"],
                 ),
                 *create_agent_card_routes(
                     final_card, card_url=_PREV_AGENT_CARD_WELL_KNOWN_PATH
