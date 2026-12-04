@@ -12,10 +12,13 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
+import hashlib
+import json
 import os
 from contextlib import asynccontextmanager
 
 from a2a.server.request_handlers import DefaultRequestHandler
+from a2a.server.request_handlers.response_helpers import agent_card_to_dict
 from a2a.server.routes import (
     add_a2a_routes_to_fastapi,
     create_agent_card_routes,
@@ -25,6 +28,9 @@ from a2a.server.routes import (
 from a2a.types import AgentCard, AgentSkill
 from a2a.utils.errors import UnsupportedOperationError
 from fastapi import FastAPI
+from starlette.requests import Request
+from starlette.responses import Response
+from starlette.routing import Route
 
 from veadk import Agent
 from veadk.a2a.agent_card import get_agent_card
@@ -53,6 +59,20 @@ _PUBLIC_PATHS = (
 )
 
 __all__ = ["A2AServerConfig", "VeA2AServer", "init_app"]
+
+
+def _agent_card_1x_payload(agent_card: AgentCard) -> dict:
+    """Return a 1.x-shaped AgentCard payload accepted by AgentKit A2A Center.
+
+    a2a-sdk's compatibility layer injects a top-level ``protocolVersion`` next
+    to ``supportedInterfaces``. AgentKit A2A Center rejects that combination
+    with ``protocolVersion and supportedInterfaces cannot be used together``.
+    Keep the legacy shape at ``/.well-known/agent.json`` and serve this 1.x
+    shape at the standard card path.
+    """
+    payload = agent_card_to_dict(agent_card)
+    payload.pop("protocolVersion", None)
+    return payload
 
 
 def _resolve_public_url(server_url: str) -> str:
@@ -176,7 +196,18 @@ class VeA2AServer:
             await self.stores.close()
 
     def build(self) -> FastAPI:
-        card_routes = [*create_agent_card_routes(self.agent_card)]
+        # The standard card path must be 1.x-shaped for AgentKit A2A Center
+        # registration. a2a-sdk's create_agent_card_routes always merges the
+        # legacy ``protocolVersion`` back in, which the center rejects when
+        # ``supportedInterfaces`` is also present. Serve the 1.x payload directly
+        # and keep the merged legacy card on the historical path below.
+        card_routes = [
+            Route(
+                "/.well-known/agent-card.json",
+                endpoint=self._serve_1x_agent_card,
+                methods=["GET"],
+            )
+        ]
         if self.config.compat_v0_3:
             # a2a-sdk 0.3.x served both paths; keep the historical one so
             # existing discovery code keeps working after the upgrade.
@@ -232,6 +263,18 @@ class VeA2AServer:
                 public_paths=_PUBLIC_PATHS,
             )
         return app
+
+    async def _serve_1x_agent_card(self, request: Request) -> Response:
+        payload = _agent_card_1x_payload(self.agent_card)
+        body = json.dumps(payload, ensure_ascii=False, separators=(",", ":"))
+        etag = f'"{hashlib.sha256(body.encode("utf-8")).hexdigest()[:32]}"'
+        if request.headers.get("if-none-match") == etag:
+            return Response(status_code=304, headers={"ETag": etag})
+        return Response(
+            content=body,
+            media_type="application/json",
+            headers={"ETag": etag},
+        )
 
 
 def init_app(

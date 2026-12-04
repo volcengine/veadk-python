@@ -184,6 +184,34 @@ def test_ve_a2a_server_serves_both_card_paths(monkeypatch):
         ] == ["0.3", "1.0"]
 
 
+def test_ve_a2a_server_standard_card_is_a2a_center_compatible(monkeypatch):
+    _patch_server_dependencies(monkeypatch)
+    server = VeA2AServer(
+        agent=_agent(),
+        url="https://example.com",
+        app_name="app",
+        short_term_memory=object(),
+    )
+    client = TestClient(server.build())
+
+    # AgentKit A2A Center rejects a card that carries both the legacy
+    # top-level protocolVersion and the 1.x supportedInterfaces.
+    standard = client.get("/.well-known/agent-card.json")
+    assert standard.status_code == 200
+    payload = standard.json()
+    assert "protocolVersion" not in payload
+    assert {i["protocolVersion"] for i in payload["supportedInterfaces"]} == {
+        "0.3",
+        "1.0",
+    }
+    assert payload["url"] == "https://example.com"
+
+    # 0.3 clients keep the historical shape on the legacy path.
+    legacy = client.get("/.well-known/agent.json")
+    assert legacy.status_code == 200
+    assert legacy.json()["protocolVersion"] == "0.3"
+
+
 def test_ve_a2a_server_can_disable_v0_3(monkeypatch):
     _patch_server_dependencies(monkeypatch)
     server = VeA2AServer(
