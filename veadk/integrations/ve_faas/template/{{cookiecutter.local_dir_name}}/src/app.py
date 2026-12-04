@@ -26,6 +26,7 @@ from fastmcp import FastMCP
 from starlette.routing import Route
 
 from google.adk.a2a.utils.agent_card_builder import AgentCardBuilder
+from a2a.server.request_handlers.response_helpers import agent_card_to_dict
 from a2a.types import AgentProvider
 
 from veadk.a2a.ve_a2a_server import init_app
@@ -117,7 +118,7 @@ def build_mcp_run_agent_func() -> Callable:
 
 async def agent_card() -> dict:
     agent_card = await agent_card_builder.build()
-    return agent_card.model_dump()
+    return agent_card_to_dict(agent_card)
 
 async def get_cozeloop_space_id() -> dict:
     return {"space_id": os.getenv("OBSERVABILITY_OPENTELEMETRY_COZELOOP_SERVICE_NAME", default="")}
@@ -127,8 +128,15 @@ load_tracer()
 # Build a run_agent function for building MCP server
 run_agent_func = build_mcp_run_agent_func()
 
+public_url = os.getenv("VEADK_A2A_PUBLIC_URL", "").strip().rstrip("/")
+if not public_url:
+    raise RuntimeError(
+        "VEADK_A2A_PUBLIC_URL is required; it must be the public JSON-RPC URL "
+        "injected at deploy time, not 0.0.0.0"
+    )
+
 a2a_app = init_app(
-    server_url="0.0.0.0",
+    server_url=public_url,
     app_name=app_name,
     agent=agent,
     short_term_memory=short_term_memory,
@@ -140,7 +148,8 @@ a2a_app.get("/get_cozeloop_space_id", operation_id="get_cozeloop_space_id", tags
 
 # === Build mcp server ===
 
-mcp = FastMCP.from_fastapi(app=a2a_app, name=app_name, include_tags={"mcp"})
+mcp = FastMCP.from_fastapi(app=a2a_app, name=app_name)
+mcp.enable(tags={"mcp"}, only=True)
 
 # Create MCP ASGI app
 mcp_app = mcp.http_app(path="/", transport="streamable-http")

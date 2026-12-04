@@ -1671,6 +1671,7 @@ def test_update_application_code_bundle_merges_only_explicit_environment(
     resource_requests: list[Any] = []
     service = object.__new__(VeFaaS)
     service.session_token = ""
+    monkeypatch.setattr(service, "merge_function_envs_and_release", Mock())
     cast(Any, service).client = SimpleNamespace(
         get_function=lambda _: SimpleNamespace(
             command="./run.sh",
@@ -2192,6 +2193,7 @@ def test_update_application_code_bundle_preserves_unspecified_sandbox_tool(
     updated_requests: list[Any] = []
     service = object.__new__(VeFaaS)
     service.session_token = ""
+    monkeypatch.setattr(service, "merge_function_envs_and_release", Mock())
     cast(Any, service).client = SimpleNamespace(
         get_function=lambda _: SimpleNamespace(
             envs=[
@@ -2226,6 +2228,7 @@ def test_update_application_code_bundle_does_not_read_or_replace_environment(
     updated_requests: list[Any] = []
     service = object.__new__(VeFaaS)
     service.session_token = ""
+    monkeypatch.setattr(service, "merge_function_envs_and_release", Mock())
     cast(Any, service).client = SimpleNamespace(
         get_function=lambda _: pytest.fail("environment should not be read"),
         update_function=updated_requests.append,
@@ -2253,6 +2256,7 @@ def test_studio_update_preserves_custom_function_command(
     updated_requests: list[Any] = []
     service = object.__new__(VeFaaS)
     service.session_token = ""
+    monkeypatch.setattr(service, "merge_function_envs_and_release", Mock())
     cast(Any, service).client = SimpleNamespace(
         get_function=lambda _: SimpleNamespace(
             command="python3 custom_server.py",

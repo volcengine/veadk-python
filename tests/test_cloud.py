@@ -31,7 +31,7 @@ os.environ["VOLCENGINE_SECRET_KEY"] = "test_secret_key"
 from veadk.cloud.cloud_agent_engine import CloudAgentEngine
 from veadk.integrations.ve_apig.ve_apig import APIGateway
 from veadk.integrations.ve_code_pipeline.ve_code_pipeline import VeCodePipeline
-from veadk.integrations.ve_faas.ve_faas import VeFaaS
+from veadk.integrations.ve_faas.ve_faas import PENDING_PUBLIC_URL, VeFaaS
 from veadk.utils.cloud_provider import (
     CloudProvider,
     agentkit_openapi_base,
@@ -74,6 +74,81 @@ def test_vefaas_create_function_uses_configured_project() -> None:
     assert request.memory_mb == 2048
 
 
+def test_vefaas_merge_function_envs_preserves_existing_and_releases() -> None:
+    service = VeFaaS(access_key="ak", secret_key="sk")
+    service.client = Mock()
+    service.client.get_function.return_value = SimpleNamespace(
+        envs=[
+            SimpleNamespace(key="_FAAS_FUNC_ID", value="fn-1"),
+            SimpleNamespace(key="APP_REGION", value="cn-beijing"),
+        ]
+    )
+    service.client.get_release_status.return_value = SimpleNamespace(status="Success")
+
+    with patch("time.sleep") as sleep:
+        service.merge_function_envs_and_release(
+            "fn-1", {"VEADK_A2A_PUBLIC_URL": "https://example.com"}
+        )
+
+    request = service.client.update_function.call_args.args[0]
+    envs = {item.key: item.value for item in request.envs}
+    assert envs["_FAAS_FUNC_ID"] == "fn-1"
+    assert envs["APP_REGION"] == "cn-beijing"
+    assert envs["VEADK_A2A_PUBLIC_URL"] == "https://example.com"
+    service.client.release.assert_called_once()
+    sleep.assert_not_called()
+
+
+def test_vefaas_merge_function_envs_skips_when_already_present() -> None:
+    service = VeFaaS(access_key="ak", secret_key="sk")
+    service.client = Mock()
+    service.client.get_function.return_value = SimpleNamespace(
+        envs=[
+            SimpleNamespace(key="VEADK_A2A_PUBLIC_URL", value="https://example.com"),
+            SimpleNamespace(key="APP_REGION", value="cn-beijing"),
+        ]
+    )
+
+    service.merge_function_envs_and_release(
+        "fn-1", {"VEADK_A2A_PUBLIC_URL": "https://example.com"}
+    )
+
+    service.client.update_function.assert_not_called()
+    service.client.release.assert_not_called()
+
+
+def test_vefaas_merge_function_envs_raises_on_failed_release() -> None:
+    service = VeFaaS(access_key="ak", secret_key="sk")
+    service.client = Mock()
+    service.client.get_function.return_value = SimpleNamespace(envs=[])
+    service.client.get_release_status.return_value = SimpleNamespace(status="Failed")
+
+    with pytest.raises(RuntimeError, match="re-release failed"):
+        service.merge_function_envs_and_release(
+            "fn-1", {"VEADK_A2A_PUBLIC_URL": "https://example.com"}
+        )
+
+
+def test_vefaas_merge_function_envs_warns_on_timeout(caplog) -> None:
+    service = VeFaaS(access_key="ak", secret_key="sk")
+    service.client = Mock()
+    service.client.get_function.return_value = SimpleNamespace(envs=[])
+    service.client.get_release_status.side_effect = lambda *args, **kwargs: (
+        SimpleNamespace(status="Deploying")
+    )
+
+    with (
+        patch("time.sleep") as sleep,
+        caplog.at_level("WARNING"),
+    ):
+        service.merge_function_envs_and_release(
+            "fn-1", {"VEADK_A2A_PUBLIC_URL": "https://example.com"}
+        )
+
+    assert "did not settle within timeout" in caplog.text
+    assert sleep.call_count == 60
+
+
 @pytest.mark.parametrize("provider", ["volcengine", "byteplus"])
 @pytest.mark.parametrize("existing", [False, True])
 @pytest.mark.parametrize("studio_resources", [False, True])
@@ -109,6 +184,7 @@ def test_cloud_deploy_function_resources(
         )
     )
     service._upload_and_mount_code = Mock()
+    service.merge_function_envs_and_release = Mock()
     service._create_application = Mock(return_value="application-id")
     service._release_application = Mock(return_value="https://studio.example")
     service.ensure_application_route_methods = Mock()
@@ -218,6 +294,7 @@ def test_vefaas_update_code_uses_resource_updating_bundle_path(
 ) -> None:
     project = tmp_path / "agent"
     project.mkdir()
+    (project / "requirements.txt").write_text("requests\n")
     service = object.__new__(VeFaaS)
     service.find_app_id_by_name = Mock(return_value="application-id")
     service._get_application_status = Mock(
@@ -233,14 +310,26 @@ def test_vefaas_update_code_uses_resource_updating_bundle_path(
             },
         )
     )
-    service._replace_application_code_bundle = Mock()
+    captured: dict[str, object] = {}
+
+    def _capture(**kwargs: object) -> None:
+        uploaded = Path(str(kwargs["path"]))
+        captured["files"] = {
+            path.relative_to(uploaded).as_posix(): path.read_text()
+            for path in uploaded.rglob("*")
+            if path.is_file()
+        }
+
+    service._replace_application_code_bundle = Mock(side_effect=_capture)
     service._release_application = Mock(return_value="https://studio.example")
+    service.merge_function_envs_and_release = Mock()
     service._set_function_min_instance = Mock()
     service.ensure_application_route_methods = Mock()
 
     def _cookiecutter(*, output_dir: str, extra_context: dict, **_: object) -> None:
         package = Path(output_dir) / str(extra_context["local_dir_name"])
-        (package / "src").mkdir(parents=True)
+        (package / "src" / "agent").mkdir(parents=True)
+        (package / "src" / "agent" / "old.py").write_text("old = True\n")
 
     monkeypatch.setattr(
         "veadk.integrations.ve_faas.ve_faas.formatted_timestamp", lambda: "stamp"
@@ -262,7 +351,199 @@ def test_vefaas_update_code_uses_resource_updating_bundle_path(
         environment_overrides=None,
         request_timeout=1800,
     )
+    files = captured["files"]
+    assert files["requirements.txt"] == "requests\n"
+    assert files["agent/requirements.txt"] == "requests\n"
+    assert "agent/old.py" not in files
     service._set_function_min_instance.assert_called_once_with("function-id")
+
+
+def test_vefaas_update_code_uses_rendered_src_in_place(
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path,
+) -> None:
+    src = tmp_path / "src"
+    (src / "a2a14_smoke").mkdir(parents=True)
+    (src / "app.py").write_text("app = None\n")
+    (src / "requirements.txt").write_text("./a2a14_smoke/x.whl\n")
+    (src / "a2a14_smoke" / "x.whl").write_text("wheel")
+
+    service = object.__new__(VeFaaS)
+    service.find_app_id_by_name = Mock(return_value="application-id")
+    service._get_application_status = Mock(
+        return_value=(
+            "deploy_success",
+            {
+                "Result": {
+                    "CloudResource": '{"framework":{"function":'
+                    '{"Id":"function-id","Name":"studio-app-fn"}}}'
+                }
+            },
+        )
+    )
+    captured: dict[str, object] = {}
+
+    def _capture(**kwargs: object) -> None:
+        uploaded = Path(str(kwargs["path"]))
+        captured["files"] = {
+            path.relative_to(uploaded).as_posix(): path.read_text()
+            for path in uploaded.rglob("*")
+            if path.is_file()
+        }
+
+    service._replace_application_code_bundle = Mock(side_effect=_capture)
+    service._release_application = Mock(return_value="https://studio.example")
+    service.merge_function_envs_and_release = Mock()
+    service._set_function_min_instance = Mock()
+    service.ensure_application_route_methods = Mock()
+
+    def _cookiecutter(*, output_dir: str, extra_context: dict, **_: object) -> None:
+        package = Path(output_dir) / str(extra_context["local_dir_name"])
+        (package / "src").mkdir(parents=True)
+
+    monkeypatch.setattr(
+        "veadk.integrations.ve_faas.ve_faas.formatted_timestamp", lambda: "stamp"
+    )
+    monkeypatch.setattr(
+        "veadk.integrations.ve_faas.ve_faas.tempfile.gettempdir",
+        lambda: str(tmp_path),
+    )
+    monkeypatch.setattr(
+        "veadk.integrations.ve_faas.ve_faas.cookiecutter", _cookiecutter
+    )
+
+    result = service._update_function_code("studio-app", str(src))
+
+    assert result == ("https://studio.example", "application-id", "function-id")
+    files = captured["files"]
+    assert files["app.py"] == "app = None\n"
+    assert files["requirements.txt"] == "./a2a14_smoke/x.whl\n"
+    assert files["a2a14_smoke/x.whl"] == "wheel"
+
+
+def test_vefaas_update_code_warns_without_requirements(
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path,
+    caplog,
+) -> None:
+    project = tmp_path / "agent"
+    project.mkdir()
+    (project / "agent.py").write_text("agent = None\n")
+
+    service = object.__new__(VeFaaS)
+    service.find_app_id_by_name = Mock(return_value="application-id")
+    service._get_application_status = Mock(
+        return_value=(
+            "deploy_success",
+            {
+                "Result": {
+                    "CloudResource": '{"framework":{"function":'
+                    '{"Id":"function-id","Name":"studio-app-fn"}}}'
+                }
+            },
+        )
+    )
+    service._replace_application_code_bundle = Mock()
+    service._release_application = Mock(return_value="https://studio.example")
+    service.merge_function_envs_and_release = Mock()
+    service._set_function_min_instance = Mock()
+    service.ensure_application_route_methods = Mock()
+
+    def _cookiecutter(*, output_dir: str, extra_context: dict, **_: object) -> None:
+        package = Path(output_dir) / str(extra_context["local_dir_name"])
+        (package / "src").mkdir(parents=True)
+
+    monkeypatch.setattr(
+        "veadk.integrations.ve_faas.ve_faas.formatted_timestamp", lambda: "stamp"
+    )
+    monkeypatch.setattr(
+        "veadk.integrations.ve_faas.ve_faas.tempfile.gettempdir",
+        lambda: str(tmp_path),
+    )
+    monkeypatch.setattr(
+        "veadk.integrations.ve_faas.ve_faas.cookiecutter", _cookiecutter
+    )
+
+    with caplog.at_level("WARNING"):
+        service._update_function_code("studio-app", str(project))
+
+    assert "No requirements.txt found" in caplog.text
+
+
+def test_vefaas_update_code_seeds_public_url_before_release(
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path,
+) -> None:
+    project = tmp_path / "agent"
+    project.mkdir()
+    (project / "requirements.txt").write_text("requests\n")
+    service = object.__new__(VeFaaS)
+    service.find_app_id_by_name = Mock(return_value="application-id")
+    service._get_application_status = Mock(
+        return_value=(
+            "deploy_success",
+            {
+                "Result": {
+                    "CloudResource": (
+                        '{"framework":{"function":{"Name":"studio-app-fn",'
+                        '"Id":"function-id"}}}'
+                    )
+                }
+            },
+        )
+    )
+    service._replace_application_code_bundle = Mock()
+    service._release_application = Mock(return_value="https://studio.example")
+    order: list[str] = []
+    service.merge_function_envs_and_release = Mock(
+        side_effect=lambda **kwargs: order.append(
+            kwargs["extra_envs"]["VEADK_A2A_PUBLIC_URL"]
+        )
+    )
+    service._set_function_min_instance = Mock()
+    service.ensure_application_route_methods = Mock()
+
+    def _cookiecutter(*, output_dir: str, extra_context: dict, **_: object) -> None:
+        package = Path(output_dir) / str(extra_context["local_dir_name"])
+        (package / "src" / "agent").mkdir(parents=True)
+
+    monkeypatch.setattr(
+        "veadk.integrations.ve_faas.ve_faas.formatted_timestamp", lambda: "stamp"
+    )
+    monkeypatch.setattr(
+        "veadk.integrations.ve_faas.ve_faas.tempfile.gettempdir",
+        lambda: str(tmp_path),
+    )
+    monkeypatch.setattr(
+        "veadk.integrations.ve_faas.ve_faas.cookiecutter", _cookiecutter
+    )
+
+    service._update_function_code("studio-app", str(project))
+
+    assert order == [PENDING_PUBLIC_URL, "https://studio.example"]
+
+
+def test_vefaas_update_bundle_seeds_public_url_before_release() -> None:
+    service = object.__new__(VeFaaS)
+    service._replace_application_code_bundle = Mock()
+    service._release_application = Mock(return_value="https://studio.example")
+    order: list[str] = []
+    service.merge_function_envs_and_release = Mock(
+        side_effect=lambda **kwargs: order.append(
+            kwargs["extra_envs"]["VEADK_A2A_PUBLIC_URL"]
+        )
+    )
+    service._set_function_min_instance = Mock()
+    service.ensure_application_route_methods = Mock()
+
+    result = service.update_application_code_bundle(
+        application_id="application-id",
+        function_id="function-id",
+        path=".",
+    )
+
+    assert result == "https://studio.example"
+    assert order == [PENDING_PUBLIC_URL]
 
 
 def test_vefaas_deploy_updates_existing_application_in_place() -> None:
@@ -282,6 +563,7 @@ def test_vefaas_deploy_updates_existing_application_in_place() -> None:
     service.update_application_code_bundle = Mock(
         return_value="https://studio.example.com"
     )
+    service.merge_function_envs_and_release = Mock()
     service._create_function = Mock()
     service._create_application = Mock()
 
@@ -454,6 +736,7 @@ def test_vefaas_deploy_can_disable_gateway_cors() -> None:
     service._create_function = Mock(return_value=("studio-app-fn", "function-id"))
     service._create_application = Mock(return_value="application-id")
     service._release_application = Mock(return_value="https://studio.example.com")
+    service.merge_function_envs_and_release = Mock()
     service._set_function_min_instance = Mock()
     service.ensure_application_route_methods = Mock()
 
@@ -1027,13 +1310,21 @@ async def test_cloud():
                     mock_vefaas_service.delete.assert_called_with("app-123")
 
                 # Test CloudApp message_send functionality
-                mock_response = Mock()
-                mock_message = Mock()
-                mock_response.root.result = mock_message
+                from a2a.types import Message, Part, Role, StreamResponse
+
+                mock_message = Message(
+                    message_id="m-1",
+                    role=Role.ROLE_AGENT,
+                    parts=[Part(text="pong-from-mock")],
+                )
+                mock_stream_response = StreamResponse(message=mock_message)
+
+                async def _stream(*args, **kwargs):
+                    yield mock_stream_response
 
                 with patch.object(cloud_app, "_get_a2a_client") as mock_get_client:
                     mock_client = AsyncMock()
-                    mock_client.send_message = AsyncMock(return_value=mock_response)
+                    mock_client.send_message = _stream
                     mock_get_client.return_value = mock_client
 
                     # Test message sending to cloud agent
@@ -1044,8 +1335,9 @@ async def test_cloud():
                     )
 
                     # Verify message sending result
-                    assert result == mock_message
-                    mock_client.send_message.assert_called_once()
+                    assert result is not None
+                    assert result.parts[0].root.text == "pong-from-mock"
+                    assert result.parts[0].text == "pong-from-mock"
 
                 # Test CloudApp delete_self functionality
                 with patch("builtins.input", return_value="y"):

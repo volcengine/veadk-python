@@ -33,7 +33,7 @@ from veadk.integrations.ve_identity.utils import (
     get_function_call_id,
     is_pending_auth_event,
 )
-from a2a.utils import new_agent_text_message
+from a2a.helpers import new_text_message
 
 from veadk.utils.logger import get_logger
 from a2a.server.tasks import TaskUpdater
@@ -240,8 +240,8 @@ class AuthRequestProcessor(BaseRunProcessor):
         updated_oauth2_auth = await active_poller.poll_for_auth()
         if task_updater:
             await task_updater.update_status(
-                TaskState.working,
-                message=new_agent_text_message("Authorization received, continuing..."),
+                TaskState.TASK_STATE_WORKING,
+                message=new_text_message("Authorization received, continuing..."),
             )
         for k, v in updated_oauth2_auth.__dict__.items():
             if (

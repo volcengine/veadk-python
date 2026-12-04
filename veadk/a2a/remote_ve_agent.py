@@ -12,11 +12,11 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
-import json
 import functools
 from typing import AsyncGenerator, Literal, Optional
 
 from a2a.client.base_client import BaseClient
+from a2a.client.card_resolver import parse_agent_card
 import httpx
 import requests
 from a2a.types import AgentCard
@@ -36,9 +36,27 @@ AGENT_CARD_WELL_KNOWN_PATH = "/.well-known/agent-card.json"
 
 
 def _convert_agent_card_dict_to_obj(agent_card_dict: dict) -> AgentCard:
-    agent_card_json_str = json.dumps(agent_card_dict, ensure_ascii=False, indent=2)
-    agent_card_object = AgentCard.model_validate_json(str(agent_card_json_str))
-    return agent_card_object
+    return parse_agent_card(agent_card_dict)
+
+
+def _rewrite_interface_urls(card: AgentCard, effective_url: str) -> AgentCard:
+    """Point every HTTP interface at the caller's origin.
+
+    ``parse_agent_card`` ignores the legacy top-level ``url`` as soon as the
+    card contains ``supportedInterfaces``.  A gateway or port-forward would
+    otherwise send the client back to the address registered inside the card,
+    so preserve each interface path but replace scheme/host/port with the URL
+    the caller actually provided.
+    """
+    base = httpx.URL(effective_url)
+    for interface in card.supported_interfaces:
+        if not interface.url:
+            continue
+        target = httpx.URL(interface.url)
+        if target.scheme not in ("http", "https"):
+            continue
+        interface.url = str(base.copy_with(path=target.path or "/", fragment=None))
+    return card
 
 
 class RemoteVeAgent(RemoteA2aAgent):
@@ -138,7 +156,18 @@ class RemoteVeAgent(RemoteA2aAgent):
         auth_token: Optional[str] = None,
         auth_method: Literal["header", "querystring"] | None = None,
         httpx_client: Optional[httpx.AsyncClient] = None,
+        tenant: str = "",
     ):
+        """Initialize the remote VeADK agent.
+
+        Args:
+            name: Unique name for this agent instance.
+            url: Base URL of the remote agent.
+            auth_token: Optional static bearer token.
+            auth_method: How to attach ``auth_token``.
+            httpx_client: Optional pre-configured HTTP client.
+            tenant: Optional A2A tenant identifier attached to every request.
+        """
         # Determine the effective URL for the agent and handle conflicts.
         effective_url = url
         if httpx_client and httpx_client.base_url:
@@ -173,10 +202,8 @@ class RemoteVeAgent(RemoteA2aAgent):
             headers=req_headers,
             params=req_params,
         ).json()
-        # replace agent_card_url with actual host
-        agent_card_dict["url"] = effective_url
-
         agent_card_object = _convert_agent_card_dict_to_obj(agent_card_dict)
+        agent_card_object = _rewrite_interface_urls(agent_card_object, effective_url)
 
         logger.debug(f"Agent card of {name}: {agent_card_object}")
 
@@ -209,6 +236,10 @@ class RemoteVeAgent(RemoteA2aAgent):
         super().__init__(
             name=name, agent_card=agent_card_object, httpx_client=client_to_use
         )
+        # ``RemoteA2aAgent`` creates ``_a2a_client`` lazily inside
+        # ``_ensure_resolved``; applying the tenant here would fail because the
+        # client does not exist yet.  ``_ensure_resolved`` below applies it.
+        self._tenant = tenant
 
         # The parent class sets _httpx_client_needs_cleanup based on whether
         # the httpx_client it received was None. Since we always pass a
@@ -225,6 +256,21 @@ class RemoteVeAgent(RemoteA2aAgent):
         # Wrap _run_async_impl with pre-run hook to ensure initialization
         # and authentication logic always executes, even if users override _run_async_impl
         self._wrap_run_async_impl()
+
+    async def _ensure_resolved(self, ctx: Optional[InvocationContext] = None):
+        """Resolve the A2A client, then attach the configured tenant."""
+        client = await super()._ensure_resolved(ctx)
+        if self._tenant:
+            from veadk.a2a.tenant import apply_tenant
+
+            apply_tenant(client, self._tenant)
+        return client
+
+    def _httpx_client(self) -> Optional[httpx.AsyncClient]:
+        """Return the underlying HTTP client, unwrapping a tenant decorator."""
+        transport = getattr(self._a2a_client, "_transport", None)
+        base = getattr(transport, "_base", transport)
+        return getattr(base, "httpx_client", None)
 
     def _wrap_run_async_impl(self) -> None:
         """Wrap _run_async_impl with a decorator that ensures pre-run logic executes.
@@ -312,15 +358,10 @@ class RemoteVeAgent(RemoteA2aAgent):
             )
             return
 
-        # Skip if transport is not available
-        if not hasattr(self._a2a_client, "_transport"):
-            logger.debug(
-                "A2A client transport not available, skipping auth token injection"
-            )
-            return
-
-        # Skip if httpx_client is not available
-        if not hasattr(self._a2a_client._transport, "httpx_client"):
+        # Skip if the underlying HTTP client is not available.  A tenant
+        # decorator wraps the transport, so unwrap ``_base`` first.
+        httpx_client = self._httpx_client()
+        if httpx_client is None:
             logger.debug(
                 "A2A client httpx_client not available, skipping auth token injection"
             )
@@ -343,7 +384,7 @@ class RemoteVeAgent(RemoteA2aAgent):
             )
 
             if tip_credential:
-                self._a2a_client._transport.httpx_client.headers.update(
+                httpx_client.headers.update(
                     {VE_TIP_TOKEN_HEADER: tip_credential.api_key}
                 )
                 logger.debug(
@@ -373,15 +414,15 @@ class RemoteVeAgent(RemoteA2aAgent):
             if self.auth_method == "querystring":
                 # Extract API key
                 api_key = credential.api_key
-                new_params = dict(self._a2a_client._transport.httpx_client.params)
+                new_params = dict(httpx_client.params)
                 new_params.update({"token": api_key})
-                self._a2a_client._transport.httpx_client.params = new_params
+                httpx_client.params = new_params
                 logger.debug(
                     f"Injected auth token via querystring for app={ctx.app_name}, user={ctx.user_id}"
                 )
             else:
                 if headers := generate_headers(credential):
-                    self._a2a_client._transport.httpx_client.headers.update(headers)
+                    httpx_client.headers.update(headers)
                     logger.debug(
                         f"Injected auth token via header for app={ctx.app_name}, user={ctx.user_id}"
                     )

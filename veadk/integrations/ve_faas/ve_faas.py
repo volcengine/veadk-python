@@ -60,6 +60,11 @@ from veadk.version import VERSION
 
 logger = get_logger(__name__)
 
+# The FaaS template validates ``VEADK_A2A_PUBLIC_URL`` at import time, but the
+# real public URL is only known after a release.  Update paths seed this
+# placeholder so a pre-existing app without the env can boot the new bundle.
+PENDING_PUBLIC_URL = "http://veadk-a2a-public-url-pending.invalid"
+
 _LARGE_CODE_BUNDLE_BYTES = 64 * 1024 * 1024
 _STANDARD_CODE_UPLOAD_TIMEOUT_SECONDS = 300
 _LARGE_CODE_UPLOAD_TIMEOUT_SECONDS = 1800
@@ -378,10 +383,17 @@ class VeFaaS:
         *,
         cpu_milli: int | None = None,
         memory_mb: int | None = None,
+        extra_envs: dict[str, str] | None = None,
     ):
         # Read envs
         envs = []
-        for key, value in veadk.config.veadk_environments.items():
+        merged_envs = {
+            key: value
+            for key, value in veadk.config.veadk_environments.items()
+            if value is not None
+        }
+        merged_envs.update(extra_envs or {})
+        for key, value in merged_envs.items():
             envs.append(EnvForCreateFunctionInput(key=key, value=value))
         logger.info(
             f"Fetch {len(envs)} environment variables.",
@@ -647,6 +659,19 @@ class VeFaaS:
                 )
         return all_items
 
+    def _ensure_public_url_env(self, function_id: str) -> None:
+        """Seed ``VEADK_A2A_PUBLIC_URL`` before releasing a new code bundle.
+
+        ``merge_function_envs_and_release`` is idempotent: when the env is
+        already present it skips the update and the release.  For an app
+        created before this env existed, it sets a syntactically valid
+        placeholder and releases once so the new code can boot.
+        """
+        self.merge_function_envs_and_release(
+            function_id=function_id,
+            extra_envs={"VEADK_A2A_PUBLIC_URL": PENDING_PUBLIC_URL},
+        )
+
     def update_application_code_bundle(
         self,
         *,
@@ -691,6 +716,10 @@ class VeFaaS:
             cpu_milli=cpu_milli,
             memory_mb=memory_mb,
         )
+        # The template validates VEADK_A2A_PUBLIC_URL at import time.  An app
+        # created before this env existed has no value, so the first release
+        # of the new code would crash before the real URL can be merged.
+        self._ensure_public_url_env(function_id)
         url = self._release_application(application_id)
         self._set_function_min_instance(function_id, max_instance=max_instance)
         if disable_gateway_cors:
@@ -846,18 +875,28 @@ class VeFaaS:
         tmp_path = temp_base / tmp_dir_name
 
         try:
-            agent_dir = tmp_path / "src" / user_proj_path.name.replace("-", "_")
-            if agent_dir.exists():
-                shutil.rmtree(agent_dir)
-            agent_dir.mkdir(parents=True, exist_ok=True)
-            shutil.copytree(user_proj_path, agent_dir, dirs_exist_ok=True)
-            user_requirements = user_proj_path / "requirements.txt"
-
-            if user_requirements.exists():
-                logger.debug("Using user-provided requirements.txt")
-                shutil.copy(user_requirements, tmp_path / "src" / "requirements.txt")
+            if (user_proj_path / "app.py").exists():
+                # `veadk init` projects pass the rendered `src` directory to
+                # deploy().  Update that directory in place instead of nesting
+                # it under `src/<project-name>`, which would break relative
+                # requirements paths such as local wheels.
+                logger.debug("Updating an already-rendered src directory in place")
+                shutil.copytree(user_proj_path, tmp_path / "src", dirs_exist_ok=True)
             else:
-                logger.warning("No requirements.txt found, using template default")
+                agent_dir = tmp_path / "src" / user_proj_path.name.replace("-", "_")
+                if agent_dir.exists():
+                    shutil.rmtree(agent_dir)
+                agent_dir.mkdir(parents=True, exist_ok=True)
+                shutil.copytree(user_proj_path, agent_dir, dirs_exist_ok=True)
+                user_requirements = user_proj_path / "requirements.txt"
+
+                if user_requirements.exists():
+                    logger.debug("Using user-provided requirements.txt")
+                    shutil.copy(
+                        user_requirements, tmp_path / "src" / "requirements.txt"
+                    )
+                else:
+                    logger.warning("No requirements.txt found, using template default")
 
             self._replace_application_code_bundle(
                 function_id=function_id,
@@ -868,6 +907,7 @@ class VeFaaS:
             logger.info(
                 f"VeFaaS function {function_name} with ID {function_id} updated."
             )
+            self._ensure_public_url_env(function_id)
             url = self._release_application(app_id)
             self._set_function_min_instance(function_id)
             self.ensure_application_route_methods(app_id)
@@ -875,6 +915,10 @@ class VeFaaS:
                 f"VeFaaS application {application_name} with ID {app_id} released."
             )
             logger.info(f"VeFaaS application {application_name} updated on {url}.")
+            self.merge_function_envs_and_release(
+                function_id=function_id,
+                extra_envs={"VEADK_A2A_PUBLIC_URL": url},
+            )
             return url, app_id, function_id
 
         finally:
@@ -1087,6 +1131,68 @@ class VeFaaS:
             time.sleep(5)
         logger.warning("Function re-release did not settle within timeout.")
 
+    def merge_function_envs_and_release(
+        self, function_id: str, extra_envs: dict
+    ) -> None:
+        """Merge ``extra_envs`` into the function's current env vars and release.
+
+        Unlike :meth:`update_function_envs_and_release`, this preserves the
+        env vars already configured on the function (including
+        platform-provided values such as ``_FAAS_FUNC_ID`` and ``APP_REGION``)
+        instead of replacing the whole list with local ``veadk_environments``.
+        It is idempotent: when the values are already present no update or
+        release is issued.
+
+        Used by :class:`veadk.cloud.cloud_agent_engine.CloudAgentEngine` to
+        inject ``VEADK_A2A_PUBLIC_URL`` after the public endpoint is known.
+        """
+        import time
+
+        from volcenginesdkvefaas import (
+            EnvForUpdateFunctionInput,
+            GetFunctionRequest,
+            GetReleaseStatusRequest,
+            ReleaseRequest,
+            UpdateFunctionRequest,
+        )
+
+        function = self.client.get_function(GetFunctionRequest(id=function_id))
+        environment = {
+            item.key: item.value for item in (getattr(function, "envs", None) or [])
+        }
+        if all(environment.get(key) == value for key, value in extra_envs.items()):
+            logger.debug(
+                "Function %s already has envs %s; skipping release.",
+                function_id,
+                sorted(extra_envs),
+            )
+            return
+
+        environment.update(extra_envs)
+        self.client.update_function(
+            UpdateFunctionRequest(
+                id=function_id,
+                envs=[
+                    EnvForUpdateFunctionInput(key=key, value=value)
+                    for key, value in environment.items()
+                ],
+            )
+        )
+        # revision_number=0 releases the latest revision.
+        self.client.release(ReleaseRequest(function_id=function_id, revision_number=0))
+
+        for _ in range(60):
+            status = self.client.get_release_status(
+                GetReleaseStatusRequest(function_id=function_id)
+            )
+            state = str(getattr(status, "status", "") or "").lower()
+            if "succ" in state or state == "done":
+                return
+            if "fail" in state or "error" in state:
+                raise RuntimeError(f"Function re-release failed: {state}")
+            time.sleep(5)
+        logger.warning("Function re-release did not settle within timeout.")
+
     def deploy(
         self,
         name: str,
@@ -1163,6 +1269,10 @@ class VeFaaS:
             logger.info(
                 f"VeFaaS application {name} with ID {existing_app_id} updated on {url}."
             )
+            self.merge_function_envs_and_release(
+                function_id=function_id,
+                extra_envs={"VEADK_A2A_PUBLIC_URL": url},
+            )
             return url, existing_app_id, function_id
 
         # Give default names
@@ -1194,8 +1304,17 @@ class VeFaaS:
             f"Start to create VeFaaS function {function_name} with path {path}. Gateway: {gateway_name}, Gateway Service: {gateway_service_name}, Gateway Upstream: {gateway_upstream_name}."
         )
         try:
+            # The template validates VEADK_A2A_PUBLIC_URL at import time, but
+            # the real public URL is only known after the first release.  Seed
+            # a syntactically valid placeholder so the first release can boot,
+            # then replace it with the real URL and release again below.
+            pending_public_url = PENDING_PUBLIC_URL
             function_name, function_id = self._create_function(
-                function_name, path, cpu_milli=cpu_milli, memory_mb=memory_mb
+                function_name,
+                path,
+                cpu_milli=cpu_milli,
+                memory_mb=memory_mb,
+                extra_envs={"VEADK_A2A_PUBLIC_URL": pending_public_url},
             )
             logger.info(
                 f"VeFaaS function {function_name} with ID {function_id} created."
@@ -1215,6 +1334,10 @@ class VeFaaS:
             logger.info(f"VeFaaS application {name} with ID {app_id} created.")
             logger.info(f"Start to release VeFaaS application {app_id}.")
             url = self._release_application(app_id)
+            self.merge_function_envs_and_release(
+                function_id=function_id,
+                extra_envs={"VEADK_A2A_PUBLIC_URL": url},
+            )
             self._set_function_min_instance(function_id, max_instance=max_instance)
             self.ensure_application_route_methods(
                 app_id,

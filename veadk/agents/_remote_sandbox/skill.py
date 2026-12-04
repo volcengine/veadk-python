@@ -23,16 +23,17 @@ from contextlib import suppress
 
 import httpx
 from a2a.client import ClientConfig, ClientFactory
-from a2a.client.errors import A2AClientHTTPError, A2AClientTimeoutError
+from a2a.client.card_resolver import parse_agent_card
+from a2a.client.errors import A2AClientError
 from a2a.types import (
-    AgentCard,
+    CancelTaskRequest,
+    GetTaskRequest,
     Message,
     Part,
-    TaskArtifactUpdateEvent,
-    TaskIdParams,
-    TaskQueryParams,
+    Role,
+    SendMessageRequest,
+    Task,
     TaskState,
-    TextPart,
 )
 from google.adk.a2a.converters.part_converter import convert_a2a_part_to_genai_part
 from google.genai import types
@@ -41,7 +42,7 @@ from veadk.agents._remote_sandbox.timeout import timeout
 from veadk.agents._remote_sandbox.code import check_lease, event_for, observation
 from veadk.agents.agentkit_remote_sandbox_agent import SandboxAgentError
 
-_ACTIVE = {TaskState.submitted, TaskState.working}
+_ACTIVE = {TaskState.TASK_STATE_SUBMITTED, TaskState.TASK_STATE_WORKING}
 
 
 def endpoint_path(endpoint, path):
@@ -49,6 +50,14 @@ def endpoint_path(endpoint, path):
     if url.scheme not in {"http", "https"} or url.userinfo or url.fragment:
         raise SandboxAgentError("Invalid Skill endpoint")
     return url.copy_with(path=url.path.rstrip("/") + "/" + path.lstrip("/"))
+
+
+def _is_text(part: Part) -> bool:
+    return part.WhichOneof("content") == "text"
+
+
+def _text_of(parts) -> str:
+    return "".join(part.text for part in parts or [] if _is_text(part))
 
 
 async def skill_events(
@@ -64,7 +73,7 @@ async def skill_events(
                         endpoint_path(endpoint, "/.well-known/agent-card.json")
                     )
                     if response.status_code == 200:
-                        card = AgentCard.model_validate(response.json())
+                        card = parse_agent_card(response.json())
                         break
                     if response.status_code not in {502, 503, 504}:
                         raise SandboxAgentError(
@@ -75,15 +84,18 @@ async def skill_events(
                 await asyncio.sleep(1)
         check_lease(agent, lease)
         # Keep the platform authority/query, using only the Card's RPC path.
-        card = card.model_copy(deep=True)
-        card.url = str(endpoint_path(endpoint, httpx.URL(card.url).path))
-        card.additional_interfaces = None
+        base = httpx.URL(endpoint)
+        for interface in card.supported_interfaces:
+            if not interface.url:
+                continue
+            target = httpx.URL(interface.url)
+            interface.url = str(base.copy_with(path=target.path or "/", fragment=None))
         client = ClientFactory(
             ClientConfig(
                 httpx_client=http,
                 streaming=bool(card.capabilities.streaming),
                 polling=True,
-                supported_transports=["JSONRPC"],
+                supported_protocol_bindings=["JSONRPC"],
                 use_client_preference=True,
             )
         ).create(card)
@@ -99,11 +111,18 @@ async def skill_events(
         invocations[turn_key] = {"status": "submitting"}
         message = Message(
             message_id=turn_key,
-            role="user",
-            parts=[Part(root=TextPart(text=task))],
+            role=Role.ROLE_USER,
+            parts=[Part(text=task)],
             context_id=context.get("context_id"),
         )
-        remote_task = None
+        request = SendMessageRequest(
+            message=message,
+            metadata={
+                "user_id": ctx.user_id,
+                "session_id": ctx.session.id,
+            },
+        )
+        remote_task: Task | None = None
         completed = False
         emitted = set()
         final_text = ""
@@ -157,81 +176,107 @@ async def skill_events(
                         )
             return result
 
-        def consume(response):
-            nonlocal remote_task, final_text, completed
-            if isinstance(response, Message):
-                completed = True
-                if response.context_id:
-                    context["context_id"] = response.context_id
-                final_text = "\n".join(
-                    p.root.text for p in response.parts if isinstance(p.root, TextPart)
-                )
-                return convert(response.parts, source=response.message_id)
-            remote_task, update = response
+        def consume_message(message: Message):
+            nonlocal final_text, completed
+            # A direct Message response is a terminal result, exactly like a
+            # completed Task.  Keep that pre-1.4 behavior so message-only
+            # Skill servers do not fail the "no terminal task" check below.
+            completed = True
+            if message.context_id:
+                context["context_id"] = message.context_id
+            final_text = "\n".join(
+                part.text for part in message.parts if _is_text(part)
+            )
+            return convert(message.parts, source=message.message_id)
+
+        def consume_task(task: Task):
+            nonlocal remote_task, final_text
+            remote_task = task
             invocations[turn_key] = {
-                "status": remote_task.status.state.value,
+                "status": TaskState.Name(task.status.state),
+                "task_id": task.id,
+            }
+            if task.context_id:
+                context["context_id"] = task.context_id
+            events = []
+            messages = list(task.history or [])
+            if task.status.message:
+                messages.append(task.status.message)
+            for msg in messages:
+                if msg.role == Role.ROLE_USER or msg.message_id in emitted:
+                    continue
+                emitted.add(msg.message_id)
+                events.extend(convert(msg.parts, source=msg.message_id))
+                if task.status.state not in _ACTIVE:
+                    text = _text_of(msg.parts)
+                    if text:
+                        final_text = text
+            # Final/polled snapshots provide authoritative artifacts.
+            for artifact in task.artifacts or []:
+                snapshots[artifact.artifact_id] = _text_of(artifact.parts)
+                tool_parts = [part for part in artifact.parts if not _is_text(part)]
+                events.extend(convert(tool_parts, source=artifact.artifact_id))
+            return events
+
+        def consume_status_update(update):
+            nonlocal remote_task, final_text
+            if remote_task is None:
+                remote_task = Task(
+                    id=update.task_id,
+                    context_id=update.context_id,
+                    status=update.status,
+                )
+            else:
+                if update.task_id:
+                    remote_task.id = update.task_id
+                if update.context_id:
+                    remote_task.context_id = update.context_id
+                remote_task.status.CopyFrom(update.status)
+            invocations[turn_key] = {
+                "status": TaskState.Name(remote_task.status.state),
                 "task_id": remote_task.id,
             }
             if remote_task.context_id:
                 context["context_id"] = remote_task.context_id
-            if isinstance(update, TaskArtifactUpdateEvent):
-                artifact = update.artifact
-                text = "".join(
-                    p.root.text for p in artifact.parts if isinstance(p.root, TextPart)
-                )
-                snapshots[artifact.artifact_id] = (
-                    (snapshots.get(artifact.artifact_id, "") + text)
-                    if update.append
-                    else text
-                )
-                return convert(artifact.parts, source=artifact.artifact_id)
             events = []
-            messages = list(remote_task.history or []) if update is None else []
-            if remote_task.status.message:
-                messages.append(remote_task.status.message)
-            for msg in messages:
-                if msg.role == "user" or msg.message_id in emitted:
-                    continue
-                emitted.add(msg.message_id)
-                events.extend(convert(msg.parts, source=msg.message_id))
+            message = update.status.message
+            if message and message.message_id not in emitted:
+                emitted.add(message.message_id)
+                events.extend(convert(message.parts, source=message.message_id))
                 if remote_task.status.state not in _ACTIVE:
-                    text = "\n".join(
-                        p.root.text for p in msg.parts if isinstance(p.root, TextPart)
-                    )
+                    text = _text_of(message.parts)
                     if text:
                         final_text = text
-            # Final/polled snapshots provide authoritative artifacts. Streaming
-            # artifact deltas were already shown; only extract tools on final.
-            if update is None or remote_task.status.state not in _ACTIVE:
-                for artifact in remote_task.artifacts or []:
-                    snapshots[artifact.artifact_id] = "".join(
-                        p.root.text
-                        for p in artifact.parts
-                        if isinstance(p.root, TextPart)
-                    )
-                    tool_parts = [
-                        p for p in artifact.parts if not isinstance(p.root, TextPart)
-                    ]
-                    events.extend(convert(tool_parts, source=artifact.artifact_id))
             return events
+
+        def consume_artifact_update(update):
+            artifact = update.artifact
+            text = _text_of(artifact.parts)
+            snapshots[artifact.artifact_id] = (
+                (snapshots.get(artifact.artifact_id, "") + text)
+                if update.append
+                else text
+            )
+            return convert(artifact.parts, source=artifact.artifact_id)
+
+        def consume(chunk):
+            if chunk.HasField("message"):
+                return consume_message(chunk.message)
+            if chunk.HasField("task"):
+                return consume_task(chunk.task)
+            if chunk.HasField("status_update"):
+                return consume_status_update(chunk.status_update)
+            if chunk.HasField("artifact_update"):
+                return consume_artifact_update(chunk.artifact_update)
+            return []
 
         try:
             async with timeout(agent.request_timeout):
                 try:
-                    async for response in client.send_message(
-                        message,
-                        request_metadata={
-                            "user_id": ctx.user_id,
-                            "session_id": ctx.session.id,
-                        },
-                    ):
-                        for event in consume(response):
+                    async for chunk in client.send_message(request):
+                        for event in consume(chunk):
                             yield event
-                except (
-                    httpx.TransportError,
-                    A2AClientHTTPError,
-                    A2AClientTimeoutError,
-                ):
+                except (httpx.TransportError, A2AClientError):
                     # An accepted Task can be queried; never send the message twice.
                     if remote_task is None:
                         raise SandboxAgentError(
@@ -240,15 +285,16 @@ async def skill_events(
                 while remote_task and remote_task.status.state in _ACTIVE:
                     await asyncio.sleep(1)
                     queried = await client.get_task(
-                        TaskQueryParams(id=remote_task.id, history_length=20)
+                        GetTaskRequest(id=remote_task.id, history_length=20)
                     )
-                    for event in consume((queried, None)):
+                    for event in consume_task(queried):
                         yield event
                 if remote_task:
                     completed = remote_task.status.state not in _ACTIVE
-                    if remote_task.status.state != TaskState.completed:
+                    if remote_task.status.state != TaskState.TASK_STATE_COMPLETED:
                         raise SandboxAgentError(
-                            f"Skill task ended with state {remote_task.status.state.value}"
+                            "Skill task ended with state "
+                            f"{TaskState.Name(remote_task.status.state)}"
                         )
                 if not completed:
                     raise SandboxAgentError(
@@ -274,6 +320,7 @@ async def skill_events(
             if remote_task and not completed:
                 with suppress(Exception):
                     await asyncio.wait_for(
-                        client.cancel_task(TaskIdParams(id=remote_task.id)), timeout=10
+                        client.cancel_task(CancelTaskRequest(id=remote_task.id)),
+                        timeout=10,
                     )
             await client.close()
