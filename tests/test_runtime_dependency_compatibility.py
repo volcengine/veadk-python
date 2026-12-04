@@ -24,7 +24,7 @@ from pathlib import Path
 ROOT = Path(__file__).resolve().parents[1]
 GOOGLE_ADK_BASELINE = "google-adk>=2.7.0,<2.15.0"
 GOOGLE_ADK_EVAL_BASELINE = "google-adk[eval]>=2.7.0,<2.15.0"
-AGENTKIT_BASELINE = "agentkit-sdk-python>=0.9.3"
+AGENTKIT_BASELINE = "agentkit-sdk-python>=0.9.5"
 OPENTELEMETRY_EXPORTER_BASELINE = "opentelemetry-exporter-otlp>=1.37.0,<1.43"
 OPENTELEMETRY_EXPORTER_LOCK_BASELINE = (
     '{ name = "opentelemetry-exporter-otlp", specifier = ">=1.37.0,<1.43" }'
@@ -50,10 +50,10 @@ def test_project_dependency_metadata_uses_runtime_compatibility_baseline() -> No
 def test_lock_metadata_matches_project_dependency_baseline() -> None:
     lock = (ROOT / "uv.lock").read_text(encoding="utf-8")
 
-    assert '{ name = "agentkit-sdk-python", specifier = ">=0.9.3" }' in lock
+    assert '{ name = "agentkit-sdk-python", specifier = ">=0.9.5" }' in lock
     assert (
         '{ name = "agentkit-sdk-python", marker = "extra == '
-        '\'harness-sidecar\'", specifier = ">=0.9.3" }'
+        '\'harness-sidecar\'", specifier = ">=0.9.5" }'
     ) in lock
     assert '{ name = "google-adk", specifier = ">=2.7.0,<2.15.0" }' in lock
     assert (

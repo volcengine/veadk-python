@@ -34,5 +34,7 @@ def test_studio_requires_agentkit_sdk_with_tos_credential_type() -> None:
 
     # TOS credential type landed in agentkit-sdk-python 0.8.5; the declared floor
     # must stay at or above it while still admitting the currently required line.
-    assert requirement.specifier.contains("0.9.3")
+    # 0.9.5 is the first release with the A2A Center card compatibility fix.
+    assert requirement.specifier.contains("0.9.5")
+    assert not requirement.specifier.contains("0.9.3")
     assert not requirement.specifier.contains("0.8.4")
