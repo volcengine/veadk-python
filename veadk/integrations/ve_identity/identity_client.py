@@ -193,6 +193,11 @@ class IdentityClient:
             region = "cn-beijing"
         self.region = region
         self._enable_vefaas_iam_fallback = enable_vefaas_iam_fallback
+        self._agentkit_service = (
+            os.getenv("VOLCENGINE_AGENTKIT_SERVICE", "")
+            or os.getenv("VOLC_AGENTKIT_SERVICE", "")
+            or "agentkit"
+        ).strip()
 
         # Store initial credentials for fallback
         if self.provider == "byteplus":
@@ -407,7 +412,7 @@ class IdentityClient:
         self, *, action: str, body: dict[str, Any]
     ) -> dict[str, Any]:
         result = self._api_client.api_client.call_api(
-            f"/{action}/2025-10-30/agentkit/post/application_json/",
+            f"/{action}/2025-10-30/{self._agentkit_service}/post/application_json/",
             "POST",
             {},
             [],

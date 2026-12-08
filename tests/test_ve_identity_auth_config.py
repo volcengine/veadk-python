@@ -112,6 +112,30 @@ def test_identity_client_get_api_key_with_project_name(monkeypatch):
     }
 
 
+def test_identity_client_agentkit_service_can_use_stg(monkeypatch):
+    monkeypatch.delenv("IDENTITY_OPENAPI_HOST", raising=False)
+    monkeypatch.setenv("VOLCENGINE_AGENTKIT_SERVICE", "agentkit_stg")
+    client = IdentityClient(enable_vefaas_iam_fallback=False)
+    client._api_client.api_client.call_api = mock.Mock(
+        return_value={
+            "Result": {
+                "WorkloadAccessToken": "wat",
+                "ExpiresAt": "2026-12-08T10:00:00Z",
+            }
+        }
+    )
+
+    client.get_workload_access_token(
+        workload_name="runtime-1",
+        project_name="default",
+    )
+
+    args, _ = client._api_client.api_client.call_api.call_args
+    assert args[0] == (
+        "/GetWorkloadAccessToken/2025-10-30/agentkit_stg/post/application_json/"
+    )
+
+
 class TestApiKeyAuth:
     """Tests for api_key_auth factory function."""
 
