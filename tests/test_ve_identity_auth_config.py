@@ -14,8 +14,11 @@
 
 """Unit tests for ve_identity auth_config module."""
 
+from unittest import mock
+
 import pytest
-from veadk.integrations.ve_identity import (
+from veadk.configs.auth_configs import VeIdentityConfig
+from veadk.integrations.ve_identity.auth_config import (
     api_key_auth,
     oauth2_auth,
     workload_auth,
@@ -23,6 +26,90 @@ from veadk.integrations.ve_identity import (
     OAuth2AuthConfig,
     WorkloadAuthConfig,
 )
+from veadk.integrations.ve_identity.identity_client import IdentityClient
+
+
+def test_identity_client_uses_explicit_endpoint(monkeypatch):
+    monkeypatch.delenv("IDENTITY_OPENAPI_HOST", raising=False)
+    monkeypatch.delenv("IDENTITY_OPENAPI_SCHEME", raising=False)
+
+    client = IdentityClient(endpoint="https://id.stg.volces.com")
+
+    assert client._api_client.api_client.configuration.host == (
+        "https://id.stg.volces.com"
+    )
+
+
+def test_veidentity_config_passes_endpoint_to_client(monkeypatch):
+    monkeypatch.delenv("IDENTITY_OPENAPI_HOST", raising=False)
+    monkeypatch.delenv("IDENTITY_OPENAPI_SCHEME", raising=False)
+
+    config = VeIdentityConfig(endpoint="https://id.stg.volces.com")
+    client = config.get_identity_client()
+
+    assert client._api_client.api_client.configuration.host == (
+        "https://id.stg.volces.com"
+    )
+
+
+def test_identity_client_get_workload_access_token_with_project_name(monkeypatch):
+    monkeypatch.delenv("IDENTITY_OPENAPI_HOST", raising=False)
+    client = IdentityClient(enable_vefaas_iam_fallback=False)
+    client._api_client.api_client.call_api = mock.Mock(
+        return_value={
+            "Result": {
+                "WorkloadAccessToken": "wat",
+                "ExpiresAt": "2026-12-08T10:00:00Z",
+            }
+        }
+    )
+
+    token = client.get_workload_access_token(
+        workload_name="runtime-1",
+        project_name="default",
+    )
+
+    assert token.workload_access_token == "wat"
+    assert token.expires_at > 0
+    client._api_client.api_client.call_api.assert_called_once()
+    args, kwargs = client._api_client.api_client.call_api.call_args
+    assert args[:3] == (
+        "/GetWorkloadAccessToken/2025-10-30/agentkit/post/application_json/",
+        "POST",
+        {},
+    )
+    assert kwargs["body"] == {
+        "ProjectName": "default",
+        "AgentId": "runtime-1",
+    }
+
+
+def test_identity_client_get_api_key_with_project_name(monkeypatch):
+    monkeypatch.delenv("IDENTITY_OPENAPI_HOST", raising=False)
+    client = IdentityClient(enable_vefaas_iam_fallback=False)
+    client._api_client.api_client.call_api = mock.Mock(
+        return_value={"Result": {"ApiKey": "sk-identity"}}
+    )
+
+    api_key = client.get_api_key(
+        provider_name="ark-apikey-agent",
+        agent_identity_token="wat",
+        project_name="default",
+    )
+
+    assert api_key == "sk-identity"
+    client._api_client.api_client.call_api.assert_called_once()
+    args, kwargs = client._api_client.api_client.call_api.call_args
+    assert args[:3] == (
+        "/GetResourceApiKey/2025-10-30/agentkit/post/application_json/",
+        "POST",
+        {},
+    )
+    assert kwargs["body"] == {
+        "ProjectName": "default",
+        "ProviderName": "ark-apikey-agent",
+        "IdentityToken": "wat",
+    }
 
 
 class TestApiKeyAuth:
