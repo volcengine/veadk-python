@@ -168,6 +168,7 @@ class IdentityClient:
         secret_key: Optional[str] = None,
         session_token: Optional[str] = None,
         region: str = "",
+        endpoint: str = "",
         provider: CloudProvider | None = None,
         enable_vefaas_iam_fallback: bool = True,
     ):
@@ -178,6 +179,7 @@ class IdentityClient:
             secret_key: VolcEngine secret key. Defaults to VOLCENGINE_SECRET_KEY env var.
             session_token: VolcEngine session token. Defaults to VOLCENGINE_SESSION_TOKEN env var.
             region: The VolcEngine region. Defaults to "cn-beijing".
+            endpoint: Optional Identity OpenAPI host or URL override.
             enable_vefaas_iam_fallback: Whether API calls may refresh credentials
                 from the VeFaaS IAM file. Defaults to True.
 
@@ -191,6 +193,11 @@ class IdentityClient:
             region = "cn-beijing"
         self.region = region
         self._enable_vefaas_iam_fallback = enable_vefaas_iam_fallback
+        self._agentkit_service = (
+            os.getenv("VOLCENGINE_AGENTKIT_SERVICE", "")
+            or os.getenv("VOLC_AGENTKIT_SERVICE", "")
+            or "agentkit"
+        ).strip()
 
         # Store initial credentials for fallback
         if self.provider == "byteplus":
@@ -228,9 +235,15 @@ class IdentityClient:
         configuration.session_token = self._initial_session_token
         configuration.logger = {}
         identity_scheme = os.getenv("IDENTITY_OPENAPI_SCHEME", "https").strip()
-        configuration.host = (
-            f"{identity_scheme}://{identity_openapi_host(region, self.provider)}"
+        identity_host = (
+            endpoint.strip()
+            .removeprefix("https://")
+            .removeprefix("http://")
+            .rstrip("/")
+            if endpoint
+            else identity_openapi_host(region, self.provider)
         )
+        configuration.host = f"{identity_scheme}://{identity_host}"
         configure_openapi_tls(configuration)
 
         self._api_client = volcenginesdkid.IDApi(
@@ -395,11 +408,40 @@ class IdentityClient:
         )
 
     @refresh_credentials
+    def _call_agentkit_action(
+        self, *, action: str, body: dict[str, Any]
+    ) -> dict[str, Any]:
+        result = self._api_client.api_client.call_api(
+            f"/{action}/2025-10-30/{self._agentkit_service}/post/application_json/",
+            "POST",
+            {},
+            [],
+            {
+                "Accept": "application/json",
+                "Content-Type": "application/json",
+            },
+            body=body,
+            post_params=[],
+            files={},
+            response_type=object,
+            auth_settings=["volcengineSign"],
+            _return_http_data_only=True,
+            collection_formats={},
+        )
+        if not isinstance(result, dict):
+            raise RuntimeError(f"{action} returned an invalid response")
+        action_result = result.get("Result", result)
+        if not isinstance(action_result, dict):
+            raise RuntimeError(f"{action} returned an invalid response")
+        return action_result
+
+    @refresh_credentials
     def get_workload_access_token(
         self,
         workload_name: Optional[str] = None,
         user_token: Optional[str] = None,
         user_id: Optional[str] = None,
+        project_name: str = "",
     ) -> WorkloadToken:
         """Retrieve a workload access token for the specified workload.
 
@@ -412,6 +454,8 @@ class IdentityClient:
             workload_name: Name of the workload identity.
             user_token: Optional JWT token for user authentication.
             user_id: Optional user ID for user-scoped authentication.
+            project_name: Optional AgentKit project name for the runtime data
+                plane contract.
 
         Returns:
             WorkloadToken containing workload_access_token and expires_at fields.
@@ -419,6 +463,32 @@ class IdentityClient:
         Note:
             If both user_token and user_id are provided, user_token takes precedence.
         """
+        if project_name:
+            if user_token or user_id:
+                raise ValueError(
+                    "project_name workload access tokens do not support "
+                    "user_token or user_id"
+                )
+            response = self._call_agentkit_action(
+                action="GetWorkloadAccessToken",
+                body={
+                    "ProjectName": project_name,
+                    "AgentId": workload_name,
+                },
+            )
+            expires_at = response.get("ExpiresAt")
+            token = response.get("WorkloadAccessToken")
+            if expires_at is None or token is None:
+                raise RuntimeError("Invalid response from identity service")
+
+            from datetime import datetime
+            import calendar
+
+            dt = datetime.strptime(expires_at, "%Y-%m-%dT%H:%M:%SZ")
+            return WorkloadToken(
+                workload_access_token=token,
+                expires_at=calendar.timegm(dt.timetuple()),
+            )
 
         def convert_response(
             response: (
@@ -621,17 +691,40 @@ class IdentityClient:
         )
 
     @refresh_credentials
-    def get_api_key(self, *, provider_name: str, agent_identity_token: str) -> str:
+    def get_api_key(
+        self,
+        *,
+        provider_name: str,
+        agent_identity_token: str,
+        project_name: str = "",
+    ) -> str:
         """Retrieve an API key from the identity service.
 
         Args:
             provider_name: Name of the API key credential provider.
             agent_identity_token: Agent's workload access token for authentication.
+            project_name: Optional AgentKit project name for the runtime data
+                plane contract.
 
         Returns:
             The API key string.
         """
         logger.info("Retrieving API key from identity service...")
+        if project_name:
+            response = self._call_agentkit_action(
+                action="GetResourceApiKey",
+                body={
+                    "ProjectName": project_name,
+                    "ProviderName": provider_name,
+                    "IdentityToken": agent_identity_token,
+                },
+            )
+            api_key = response.get("ApiKey")
+            if not isinstance(api_key, str):
+                raise RuntimeError("Identity service returned an invalid API key")
+            logger.info("Successfully retrieved API key")
+            return api_key
+
         request = volcenginesdkid.GetResourceApiKeyRequest(
             provider_name=provider_name,
             identity_token=agent_identity_token,

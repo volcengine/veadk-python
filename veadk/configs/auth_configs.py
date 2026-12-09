@@ -134,6 +134,7 @@ class VeIdentityConfig(BaseSettings):
                 secret_key=secret_key,
                 session_token=session_token,
                 region=self.region,
+                endpoint=self.endpoint,
             )
 
         return self._identity_client

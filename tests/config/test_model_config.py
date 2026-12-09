@@ -13,8 +13,10 @@
 # limitations under the License.
 
 import os
+from types import SimpleNamespace
 from unittest import TestCase, mock
-from veadk.configs.model_configs import RealtimeModelConfig
+
+from veadk.configs.model_configs import ModelConfig, RealtimeModelConfig
 
 
 class TestRealtimeModelConfig(TestCase):
@@ -60,3 +62,35 @@ class TestRealtimeModelConfig(TestCase):
             second_call = config.api_key
             self.assertEqual(first_call, second_call)
             self.assertEqual(first_call, "test_key")
+
+
+class TestModelConfig(TestCase):
+    @mock.patch.dict(
+        os.environ,
+        {
+            "MODEL_API_KEY_PROVIDER_NAME": "ark-apikey-agent",
+            "AGENTKIT_RUNTIME_ID": "runtime-1",
+            "MODEL_AGENT_API_KEY": "sk-legacy",
+        },
+    )
+    @mock.patch("veadk.configs.auth_configs.VeIdentityConfig.get_identity_client")
+    def test_api_key_from_identity_provider(self, mock_get_identity_client):
+        client = mock.Mock()
+        client.get_workload_access_token.return_value = SimpleNamespace(
+            workload_access_token="wat"
+        )
+        client.get_api_key.return_value = "sk-identity"
+        mock_get_identity_client.return_value = client
+
+        config = ModelConfig()
+
+        self.assertEqual(config.api_key, "sk-identity")
+        client.get_workload_access_token.assert_called_once_with(
+            workload_name="runtime-1",
+            project_name="",
+        )
+        client.get_api_key.assert_called_once_with(
+            provider_name="ark-apikey-agent",
+            agent_identity_token="wat",
+            project_name="",
+        )

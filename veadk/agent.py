@@ -41,6 +41,7 @@ from typing_extensions import Any
 
 from veadk.decision import DecisionConfig, load_decision_config
 from veadk.config import settings
+from veadk.configs.model_api_key import resolve_model_api_key
 from veadk.consts import DEFAULT_AGENT_NAME, DEFAULT_MODEL_EXTRA_CONFIG
 from veadk.knowledgebase import KnowledgeBase
 from veadk.memory.long_term_memory import (
@@ -412,22 +413,17 @@ class Agent(LlmAgent):
             if callable(prepare_parent_agent):
                 prepare_parent_agent(self)
 
-        # Resolve the model API key when not set explicitly. A key value always
-        # wins over a key name. Precedence:
+        # Resolve the model API key. A key value always wins over a key name.
+        # Precedence:
         #   explicit model_api_key
+        #   > MODEL_API_KEY_PROVIDER_NAME Identity provider
         #   > MODEL_AGENT_API_KEY env
         #   > model_api_key_name / MODEL_AGENT_API_KEY_NAME (resolved by name)
         #   > first ARK key in the account
-        if not self.model_api_key:
-            env_key = os.getenv("MODEL_AGENT_API_KEY")
-            if env_key:
-                self.model_api_key = env_key
-            elif self.model_api_key_name:
-                from veadk.auth.veauth.ark_veauth import get_ark_token
-
-                self.model_api_key = get_ark_token(api_key_name=self.model_api_key_name)
-            else:
-                self.model_api_key = settings.model.api_key
+        self.model_api_key = resolve_model_api_key(
+            explicit_api_key=self.model_api_key,
+            api_key_name=self.model_api_key_name,
+        )
 
         # Initialize run_processor if not provided
         if self.run_processor is None:
