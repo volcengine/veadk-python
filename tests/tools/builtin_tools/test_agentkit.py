@@ -113,8 +113,23 @@ class TestResolveAgentkitToolId(unittest.TestCase):
             "AGENTKIT_TOOL_ID_SCRIPT",
             "AGENTKIT_TOOL_ID_SKILLS",
             "AGENTKIT_TOOL_ID_OPENCODE",
+            "AGENTKIT_ENVIRONMENT_ID",
+            "AGENTKIT_ENVIRONMENT_REGION",
+            "AGENTKIT_ENVIRONMENT_HOST",
+            "AGENTKIT_OPENAPI_HOST",
+            "AGENTKIT_TOOL_REGION",
+            "AGENTKIT_TOOL_HOST",
+            "AGENTKIT_TOOL_SERVICE_CODE",
+            "AGENTKIT_TOOL_SCHEME",
+            "CLOUD_PROVIDER",
+            "REGION",
+            "VOLCENGINE_ACCESS_KEY",
+            "VOLCENGINE_SECRET_KEY",
+            "VOLCENGINE_SESSION_TOKEN",
+            "BYTEPLUS_SESSION_TOKEN",
         ]:
             os.environ.pop(env_name, None)
+        self.agentkit_module.clear_agentkit_environment_cache()
 
     def tearDown(self):
         self.env_patcher.stop()
@@ -157,8 +172,189 @@ class TestResolveAgentkitToolId(unittest.TestCase):
         self.assertEqual(tool_id, "default-tool")
 
     def test_resolve_raises_when_all_tool_ids_missing(self):
-        with self.assertRaisesRegex(ValueError, "AGENTKIT_TOOL_ID"):
+        with self.assertRaisesRegex(
+            ValueError, "AGENTKIT_TOOL_ID.*AGENTKIT_ENVIRONMENT_ID"
+        ):
             self.agentkit_module.resolve_agentkit_tool_id("AGENTKIT_TOOL_ID_SCRIPT")
+
+    def test_resolve_prefers_tool_id_over_environment_id(self):
+        os.environ["AGENTKIT_TOOL_ID"] = "default-tool"
+        os.environ["AGENTKIT_ENVIRONMENT_ID"] = "env-123"
+
+        with patch.object(self.agentkit_module, "ve_request") as ve_request:
+            tool_id = self.agentkit_module.resolve_agentkit_tool_id(
+                "AGENTKIT_TOOL_ID_SCRIPT"
+            )
+
+        self.assertEqual(tool_id, "default-tool")
+        ve_request.assert_not_called()
+
+    def test_resolve_from_environment_id_uses_control_plane_and_caches(self):
+        os.environ["AGENTKIT_ENVIRONMENT_ID"] = "env-123"
+        os.environ["AGENTKIT_ENVIRONMENT_REGION"] = "cn-shanghai"
+        os.environ["VOLCENGINE_ACCESS_KEY"] = "env-ak"
+        os.environ["VOLCENGINE_SECRET_KEY"] = "env-sk"
+
+        with patch.object(
+            self.agentkit_module,
+            "ve_request",
+            return_value={
+                "Result": {
+                    "EnvironmentId": "env-123",
+                    "Status": "Active",
+                    "ToolId": "t-from-env",
+                    "Config": {"Type": "Cloud"},
+                }
+            },
+        ) as ve_request:
+            first = self.agentkit_module.resolve_agentkit_tool_id(
+                "AGENTKIT_TOOL_ID_SCRIPT"
+            )
+            second = self.agentkit_module.resolve_agentkit_tool_id()
+
+        self.assertEqual(first, "t-from-env")
+        self.assertEqual(second, "t-from-env")
+        ve_request.assert_called_once()
+        kwargs = ve_request.call_args.kwargs
+        self.assertEqual(kwargs["action"], "GetEnvironment")
+        self.assertEqual(kwargs["request_body"], {"EnvironmentId": "env-123"})
+        self.assertEqual(kwargs["service"], "agentkit")
+        self.assertEqual(kwargs["version"], "2025-10-30")
+        self.assertEqual(kwargs["region"], "cn-shanghai")
+        self.assertEqual(kwargs["host"], "agentkit.cn-shanghai.volcengineapi.com")
+        self.assertEqual(kwargs["ak"], "env-ak")
+        self.assertEqual(kwargs["sk"], "env-sk")
+
+    def test_resolve_from_environment_id_uses_tool_state_credentials_and_scopes_cache(
+        self,
+    ):
+        os.environ["AGENTKIT_ENVIRONMENT_ID"] = "env-123"
+
+        with patch.object(
+            self.agentkit_module,
+            "ve_request",
+            side_effect=[
+                {"Result": {"ToolId": "t-state-1", "Config": {"Type": "Cloud"}}},
+                {"Result": {"ToolId": "t-state-2", "Config": {"Type": "Cloud"}}},
+            ],
+        ) as ve_request:
+            first = self.agentkit_module.resolve_agentkit_tool_id(
+                tool_state={
+                    "VOLCENGINE_ACCESS_KEY": "ak-1",
+                    "VOLCENGINE_SECRET_KEY": "sk-1",
+                }
+            )
+            second = self.agentkit_module.resolve_agentkit_tool_id(
+                tool_state={
+                    "VOLCENGINE_ACCESS_KEY": "ak-2",
+                    "VOLCENGINE_SECRET_KEY": "sk-2",
+                }
+            )
+
+        self.assertEqual(first, "t-state-1")
+        self.assertEqual(second, "t-state-2")
+        self.assertEqual(ve_request.call_count, 2)
+        self.assertEqual(ve_request.call_args_list[0].kwargs["ak"], "ak-1")
+        self.assertEqual(ve_request.call_args_list[1].kwargs["ak"], "ak-2")
+
+    def test_resolve_from_environment_id_forwards_sts_session_token(self):
+        os.environ["AGENTKIT_ENVIRONMENT_ID"] = "env-sts"
+        os.environ["VOLCENGINE_ACCESS_KEY"] = "sts-ak"
+        os.environ["VOLCENGINE_SECRET_KEY"] = "sts-sk"
+        os.environ["VOLCENGINE_SESSION_TOKEN"] = "sts-token"
+
+        with patch.object(
+            self.agentkit_module,
+            "ve_request",
+            return_value={
+                "Result": {
+                    "EnvironmentId": "env-sts",
+                    "Status": "Active",
+                    "ToolId": "t-sts",
+                    "Config": {"Type": "Cloud"},
+                }
+            },
+        ) as ve_request:
+            tool_id = self.agentkit_module.resolve_agentkit_tool_id()
+
+        self.assertEqual(tool_id, "t-sts")
+        kwargs = ve_request.call_args.kwargs
+        self.assertEqual(kwargs["ak"], "sts-ak")
+        self.assertEqual(kwargs["sk"], "sts-sk")
+        self.assertEqual(kwargs["header"], {"X-Security-Token": "sts-token"})
+
+    def test_get_credentials_forwards_session_token_from_tool_state(self):
+        ak, sk, header = self.agentkit_module.get_agentkit_credentials(
+            tool_state={
+                "VOLCENGINE_ACCESS_KEY": "state-ak",
+                "VOLCENGINE_SECRET_KEY": "state-sk",
+                "VOLCENGINE_SESSION_TOKEN": "state-token",
+            }
+        )
+
+        self.assertEqual(ak, "state-ak")
+        self.assertEqual(sk, "state-sk")
+        self.assertEqual(header, {"X-Security-Token": "state-token"})
+
+    def test_resolve_from_self_hosted_environment_raises_and_does_not_cache(self):
+        os.environ["AGENTKIT_ENVIRONMENT_ID"] = "env-selfhosted"
+
+        with patch.object(
+            self.agentkit_module,
+            "ve_request",
+            return_value={
+                "Result": {
+                    "EnvironmentId": "env-selfhosted",
+                    "Status": "Active",
+                    "Config": {"Type": "SelfHosted"},
+                }
+            },
+        ) as ve_request:
+            with self.assertRaisesRegex(ValueError, "SelfHosted"):
+                self.agentkit_module.resolve_agentkit_tool_id()
+            with self.assertRaisesRegex(ValueError, "SelfHosted"):
+                self.agentkit_module.resolve_agentkit_tool_id()
+
+        self.assertEqual(ve_request.call_count, 2)
+
+    def test_resolve_from_environment_error_response_raises_and_does_not_cache(self):
+        os.environ["AGENTKIT_ENVIRONMENT_ID"] = "env-missing"
+
+        with patch.object(
+            self.agentkit_module,
+            "ve_request",
+            return_value={
+                "ResponseMetadata": {
+                    "Error": {
+                        "Code": "InvalidEnvironment.NotFound",
+                        "Message": "environment not found",
+                    }
+                }
+            },
+        ) as ve_request:
+            with self.assertRaisesRegex(RuntimeError, "InvalidEnvironment.NotFound"):
+                self.agentkit_module.resolve_agentkit_tool_id()
+            with self.assertRaisesRegex(RuntimeError, "InvalidEnvironment.NotFound"):
+                self.agentkit_module.resolve_agentkit_tool_id()
+
+        self.assertEqual(ve_request.call_count, 2)
+
+    def test_resolve_from_environment_missing_tool_id_raises(self):
+        os.environ["AGENTKIT_ENVIRONMENT_ID"] = "env-pending"
+
+        with patch.object(
+            self.agentkit_module,
+            "ve_request",
+            return_value={
+                "Result": {
+                    "EnvironmentId": "env-pending",
+                    "Status": "Active",
+                    "Config": {"Type": "Cloud"},
+                }
+            },
+        ):
+            with self.assertRaisesRegex(RuntimeError, "did not return a ToolId"):
+                self.agentkit_module.resolve_agentkit_tool_id()
 
 
 class TestAgentkitEndpointConfig(unittest.TestCase):
@@ -171,6 +367,9 @@ class TestAgentkitEndpointConfig(unittest.TestCase):
         self.env_patcher.start()
         for env_name in [
             "AGENTKIT_TOOL_REGION",
+            "AGENTKIT_ENVIRONMENT_REGION",
+            "AGENTKIT_ENVIRONMENT_HOST",
+            "AGENTKIT_OPENAPI_HOST",
             "AGENTKIT_TOOL_HOST",
             "AGENTKIT_TOOL_SERVICE_CODE",
             "AGENTKIT_TOOL_SCHEME",
@@ -211,6 +410,40 @@ class TestAgentkitEndpointConfig(unittest.TestCase):
 
         self.assertEqual(region, "ap-southeast-1")
         self.assertEqual(host, "agentkit.ap-southeast-1.bytepluses.com")
+
+    def test_endpoint_config_falls_back_to_environment_region(self):
+        os.environ["AGENTKIT_ENVIRONMENT_REGION"] = "cn-shanghai"
+
+        _, region, host, _ = self.agentkit_module.get_agentkit_endpoint_config()
+
+        self.assertEqual(region, "cn-shanghai")
+        self.assertEqual(host, "agentkit.cn-shanghai.volces.com")
+
+    def test_control_endpoint_config_defaults_and_byteplus(self):
+        service, region, host, scheme = (
+            self.agentkit_module.get_agentkit_control_endpoint_config()
+        )
+        self.assertEqual(service, "agentkit")
+        self.assertEqual(region, "cn-beijing")
+        self.assertEqual(host, "agentkit.cn-beijing.volcengineapi.com")
+        self.assertEqual(scheme, "https")
+
+        os.environ["CLOUD_PROVIDER"] = "byteplus"
+        _, bp_region, bp_host, _ = (
+            self.agentkit_module.get_agentkit_control_endpoint_config()
+        )
+        self.assertEqual(bp_region, "ap-southeast-1")
+        self.assertEqual(bp_host, "agentkit.ap-southeast-1.byteplusapi.com")
+
+    def test_control_endpoint_config_prefers_environment_region_and_host_override(self):
+        os.environ["AGENTKIT_TOOL_REGION"] = "cn-beijing"
+        os.environ["AGENTKIT_ENVIRONMENT_REGION"] = "cn-shanghai"
+        os.environ["AGENTKIT_ENVIRONMENT_HOST"] = "custom.top.internal"
+
+        _, region, host, _ = self.agentkit_module.get_agentkit_control_endpoint_config()
+
+        self.assertEqual(region, "cn-shanghai")
+        self.assertEqual(host, "custom.top.internal")
 
 
 class TestInvokeAgentkitExecBash(unittest.TestCase):

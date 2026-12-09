@@ -44,7 +44,14 @@ def invoke_skill(
         raise ValueError("tool_context is required for invoke_skill")
     _validate_timeout(timeout)
 
-    tool_id = resolve_agentkit_tool_id("AGENTKIT_TOOL_ID_SKILLS")
+    tool_state = tool_context.state if tool_context else None
+    tool_id = (
+        resolve_agentkit_tool_id("AGENTKIT_TOOL_ID_SKILLS", tool_state=tool_state)
+        if tool_state
+        and tool_state.get("VOLCENGINE_ACCESS_KEY")
+        and tool_state.get("VOLCENGINE_SECRET_KEY")
+        else resolve_agentkit_tool_id("AGENTKIT_TOOL_ID_SKILLS")
+    )
     try:
         endpoint = ensure_agentkit_session_endpoint(
             tool_id=tool_id,

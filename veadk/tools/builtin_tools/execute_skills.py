@@ -525,7 +525,14 @@ def execute_skills(
     if env_vars is not None:
         raise ValueError("env_vars is not supported for execute_skills A2A execution")
 
-    tool_id = resolve_agentkit_tool_id("AGENTKIT_TOOL_ID_SKILLS")
+    tool_state = tool_context.state if tool_context else None
+    tool_id = (
+        resolve_agentkit_tool_id("AGENTKIT_TOOL_ID_SKILLS", tool_state=tool_state)
+        if tool_state
+        and tool_state.get("VOLCENGINE_ACCESS_KEY")
+        and tool_state.get("VOLCENGINE_SECRET_KEY")
+        else resolve_agentkit_tool_id("AGENTKIT_TOOL_ID_SKILLS")
+    )
     return _execute_skills_via_skill_api(
         workflow_prompt=workflow_prompt,
         tool_id=tool_id,

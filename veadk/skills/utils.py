@@ -252,6 +252,7 @@ def _get_agentkit_endpoint(region_override: str | None = None) -> tuple[str, str
     region = (
         region_override
         or os.getenv("AGENTKIT_TOOL_REGION")
+        or os.getenv("AGENTKIT_ENVIRONMENT_REGION")
         or (os.getenv("REGION") if provider != "byteplus" else None)
         or default_region
     )

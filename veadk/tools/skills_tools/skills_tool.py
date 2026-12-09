@@ -121,6 +121,7 @@ class SkillsTool(BaseTool):
         )
         region = (
             os.getenv("AGENTKIT_TOOL_REGION")
+            or os.getenv("AGENTKIT_ENVIRONMENT_REGION")
             or (os.getenv("REGION") if cloud_provider != "byteplus" else None)
             or default_region
         )
@@ -510,6 +511,7 @@ class SkillsTool(BaseTool):
         )
         region = (
             os.getenv("AGENTKIT_TOOL_REGION")
+            or os.getenv("AGENTKIT_ENVIRONMENT_REGION")
             or (os.getenv("REGION") if cloud_provider != "byteplus" else None)
             or default_region
         )

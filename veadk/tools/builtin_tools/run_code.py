@@ -108,7 +108,14 @@ def run_code(
         f"hard_timeout={hard_timeout} code_chars={_safe_len(code)}",
     )
 
-    tool_id = resolve_agentkit_tool_id("AGENTKIT_TOOL_ID_SCRIPT")
+    tool_state = tool_context.state if tool_context else None
+    tool_id = (
+        resolve_agentkit_tool_id("AGENTKIT_TOOL_ID_SCRIPT", tool_state=tool_state)
+        if tool_state
+        and tool_state.get("VOLCENGINE_ACCESS_KEY")
+        and tool_state.get("VOLCENGINE_SECRET_KEY")
+        else resolve_agentkit_tool_id("AGENTKIT_TOOL_ID_SCRIPT")
+    )
     service, region, host, _ = get_agentkit_endpoint_config()
     logger.debug(f"tools endpoint: {host}")
 
@@ -120,7 +127,6 @@ def run_code(
         f"Running code in language: {language}, session_id={session_id}, code={code}, tool_id={tool_id}, host={host}, service={service}, region={region}, timeout={timeout}",
     )
 
-    tool_state = tool_context.state if tool_context else None
     ttl = int(os.getenv("AGENTKIT_TOOL_TTL", "1800"))
     if language.lower() in {"bash", "shell"}:
         res = invoke_agentkit_exec_bash(

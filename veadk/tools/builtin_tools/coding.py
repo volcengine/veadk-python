@@ -24,7 +24,14 @@ def coding(
     timeout: int = 900,
 ) -> str:
     """Create code with the pre-configured OpenCode AgentKit sandbox."""
-    tool_id = resolve_agentkit_tool_id("AGENTKIT_TOOL_ID_OPENCODE")
+    tool_state = tool_context.state if tool_context else None
+    tool_id = (
+        resolve_agentkit_tool_id("AGENTKIT_TOOL_ID_OPENCODE", tool_state=tool_state)
+        if tool_state
+        and tool_state.get("VOLCENGINE_ACCESS_KEY")
+        and tool_state.get("VOLCENGINE_SECRET_KEY")
+        else resolve_agentkit_tool_id("AGENTKIT_TOOL_ID_OPENCODE")
+    )
     return run_sandbox_agent(
         workflow_prompt=workflow_prompt,
         tool_id=tool_id,

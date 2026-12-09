@@ -427,9 +427,19 @@ def create_computer_use_toolset(
     tool_id = (
         tool_id
         or os.getenv("AGENTKIT_TOOL_ID_CUA")
-        or os.getenv("AGENTKIT_TOOL_ID", "")
+        or os.getenv("AGENTKIT_TOOL_ID")
+        or ""
     )
-    region = region or os.getenv("AGENTKIT_TOOL_REGION", "cn-beijing")
+    if not tool_id and (os.getenv("AGENTKIT_ENVIRONMENT_ID") or "").strip():
+        from veadk.tools.builtin_tools._agentkit import resolve_agentkit_tool_id
+
+        tool_id = resolve_agentkit_tool_id()
+    region = (
+        region
+        or os.getenv("AGENTKIT_TOOL_REGION")
+        or os.getenv("AGENTKIT_ENVIRONMENT_REGION")
+        or "cn-beijing"
+    )
     if connection_params is None:
         wheel_url = os.getenv("CUA_MCP_WHEEL_URL", "").strip()
         if not wheel_url:
