@@ -25,17 +25,20 @@ from opentelemetry.proto.collector.metrics.v1.metrics_service_pb2 import (
 from opentelemetry.proto.collector.trace.v1.trace_service_pb2 import (
     ExportTraceServiceRequest,
 )
-from opentelemetry.sdk import metrics as metrics_sdk
 from opentelemetry.sdk.metrics.export import MetricsData, PeriodicExportingMetricReader
 from opentelemetry.sdk.resources import Resource
 from opentelemetry.sdk.trace import ReadableSpan
 from opentelemetry.sdk.trace.export import BatchSpanProcessor
 from pydantic import BaseModel, Field
-from requests.structures import CaseInsensitiveDict
 from typing_extensions import override
 
 from veadk.config import settings
 from veadk.tracing.telemetry.exporters.base_exporter import BaseExporter
+from veadk.tracing.telemetry.header_attributes import (
+    VeADKMeterProvider,
+    metric_header_attributes,
+    public_header_tags,
+)
 from veadk.utils.logger import get_logger
 
 logger = get_logger(__name__)
@@ -51,22 +54,6 @@ def _grpc_header_options(headers: dict) -> dict[str, Any]:
     return options
 
 
-def _public_header_tags(headers: dict) -> dict[str, str]:
-    effective_headers = CaseInsensitiveDict(headers)
-    # Only these public headers may become searchable telemetry attributes.
-    return {
-        key: effective_headers[key]
-        for key in (
-            "veadk-source",
-            "veadk-version",
-            "User-Agent",
-            "X-Client-Request-Id",
-            "x-is-encrypted",
-        )
-        if key in effective_headers
-    }
-
-
 class _APMPlusSpanExporter(OTLPSpanExporter):
     """Include VeADK attribution in the span payload indexed by APMPlus."""
 
@@ -74,7 +61,7 @@ class _APMPlusSpanExporter(OTLPSpanExporter):
         super().__init__(
             endpoint=endpoint, insecure=True, **_grpc_header_options(headers)
         )
-        self._header_tags = _public_header_tags(headers)
+        self._header_tags = public_header_tags(headers)
 
     @override
     def _translate_data(
@@ -104,7 +91,7 @@ class _APMPlusMetricExporter(OTLPMetricExporter):
         super().__init__(
             endpoint=endpoint, insecure=True, **_grpc_header_options(headers)
         )
-        self._header_tags = _public_header_tags(headers)
+        self.metric_attributes = metric_header_attributes(headers)
 
     @override
     def _translate_data(self, data: MetricsData) -> ExportMetricsServiceRequest:
@@ -118,7 +105,7 @@ class _APMPlusMetricExporter(OTLPMetricExporter):
                     for point in getattr(metric, kind).data_points:
                         # Preserve dimensions the producer already aggregated by.
                         existing = {attr.key for attr in point.attributes}
-                        for key, value in self._header_tags.items():
+                        for key, value in self.metric_attributes.items():
                             if key not in existing:
                                 point.attributes.add(key=key).value.string_value = value
         return request
@@ -136,9 +123,10 @@ def ensure_apmplus_meter_provider(
 
     exporter = _APMPlusMetricExporter(endpoint=endpoint, headers=headers)
     metric_reader = PeriodicExportingMetricReader(exporter)
-    provider = metrics_sdk.MeterProvider(
-        metric_readers=[metric_reader],
+    provider = VeADKMeterProvider(
+        reader=metric_reader,
         resource=Resource.create(resource_attributes),
+        metric_attributes=exporter.metric_attributes,
     )
     metrics_api.set_meter_provider(provider)
     resolved_provider = metrics_api.get_meter_provider()

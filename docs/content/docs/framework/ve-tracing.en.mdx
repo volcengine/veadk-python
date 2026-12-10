@@ -87,7 +87,9 @@ python agent.py
 
 Define an APMPlus data exporter to connect your agent's trace and metrics data to the Volcengine APMPlus platform.
 
-The VeADK APMPlus exporter also writes the effective values of the five headers above to identically named tags on every span. The VeADK-managed APMPlus metric exporter adds these five attributes to each metric data point, preserving any existing value for the same key. For example, you can group `gen_ai.client.token.usage` by both `veadk-source` and `gen_ai_token_type`. Set `MODEL_AGENT_CLIENT_REQ_ID` to search APMPlus by `X-Client-Request-Id`. The `ListSpan` API returns these case-sensitive names in each span’s `Tags`.
+The VeADK APMPlus exporter also writes the effective values of the five headers above to identically named tags on every span. Set `MODEL_AGENT_CLIENT_REQ_ID` to search APMPlus by `X-Client-Request-Id`. The `ListSpan` API returns these case-sensitive names in each span’s `Tags`.
+
+VeADK records Portal metrics with the dimensions `user_agent`, `x_client_request_id`, `veadk_source`, `veadk_version`, and `x_is_encrypted`. These dimensions also reach an application- or Runtime-managed OpenTelemetry MeterProvider. For example, group `gen_ai_client_token_usage_sum` by `veadk_source` and `gen_ai_token_type` in PromQL. The configured metric pipeline determines which backend receives the measurements.
 
 ### Preparation
 

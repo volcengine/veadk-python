@@ -218,6 +218,45 @@ def test_missing_usage_does_not_record_token_metrics(fresh_global_meter_provider
     assert reader.get_metrics_data() is None
 
 
+def test_portal_measurements_have_dimensions_with_runtime_owned_provider(
+    fresh_global_meter_provider, monkeypatch
+):
+    monkeypatch.setenv("MODEL_AGENT_CLIENT_REQ_ID", "agentkit/managed-test")
+    monkeypatch.setenv("MODEL_AGENT_ENCRYPTED", "false")
+    recorder = PortalMetricRecorder()
+    reader = InMemoryMetricReader()
+    metrics_api.set_meter_provider(metrics_sdk.MeterProvider(metric_readers=[reader]))
+    recorder.record_call_llm(
+        SimpleNamespace(agent=SimpleNamespace(), run_config=None),
+        "event",
+        LlmRequest(model="test-model"),
+        LlmResponse(
+            usage_metadata=types.GenerateContentResponseUsageMetadata(
+                prompt_token_count=23, candidates_token_count=7
+            )
+        ),
+    )
+    expected = {
+        "user_agent": f"VeADK/{VERSION}",
+        "x_client_request_id": "agentkit/managed-test",
+        "veadk_source": "veadk",
+        "veadk_version": VERSION,
+        "x_is_encrypted": "false",
+    }
+    data = reader.get_metrics_data()
+    tokens = {}
+    for resource in data.resource_metrics:
+        for scope in resource.scope_metrics:
+            for metric in scope.metrics:
+                for point in metric.data.data_points:
+                    assert point.attributes.items() >= expected.items()
+                    assert "veadk.tracing.telemetry.timing" not in point.attributes
+                    if metric.name == "gen_ai.client.token.usage":
+                        assert point.attributes["gen_ai_response_model"] == "test-model"
+                        tokens[point.attributes["gen_ai_token_type"]] = point.sum
+    assert tokens == {"input": 23, "output": 7}
+
+
 def test_apmplus_reuses_preconfigured_global_provider(
     fresh_global_meter_provider,
     monkeypatch,
@@ -356,15 +395,15 @@ def test_apmplus_metric_points_include_public_header_dimensions(
         # These measurements already belong to distinct series before export.
         gauge = recorder.meter.create_gauge("test.series")
         expected = {
-            "User-Agent": "test-agent",
-            "X-Client-Request-Id": "agentkit/test-runtime",
-            "veadk-source": "custom",
-            "veadk-version": VERSION,
-            "x-is-encrypted": "false",
+            "user_agent": "test-agent",
+            "x_client_request_id": "agentkit/test-runtime",
+            "veadk_source": "custom",
+            "veadk_version": VERSION,
+            "x_is_encrypted": "false",
         }
         for _ in range(2):
             for source in ("a", "b"):
-                gauge.set(3, {"veadk-source": source})
+                gauge.set(3, {"veadk_source": source})
             assert recorder.provider.force_flush()
             request = service.return_value.Export.call_args.kwargs["request"]
             metrics = {
@@ -390,10 +429,10 @@ def test_apmplus_metric_points_include_public_header_dimensions(
             }
             assert len(series) == 2
             observed = sorted(
-                (dimensions(p) for p in series), key=lambda attrs: attrs["veadk-source"]
+                (dimensions(p) for p in series), key=lambda attrs: attrs["veadk_source"]
             )
             assert observed == [
-                expected | {"veadk-source": source} for source in ("a", "b")
+                expected | {"veadk_source": source} for source in ("a", "b")
             ]
 
 
