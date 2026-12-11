@@ -230,7 +230,7 @@ script rounds to run, and this budget is the only hard stop.
 
 #### Workspace lifetime
 
-By default a workspace is keyed by `app_name` / `user_id` / `session_id` / agent name: every invocation of one session **shares the same directory**, and it is not deleted at the end of a turn, so files written by one turn are still there for the next. The whole tree is removed when the process exits; while the process runs, session workspaces left **idle for more than 6 hours** are reaped the next time a workspace is created, which bounds disk growth in a long-lived server.
+By default a workspace is keyed by `app_name` / `user_id` / `session_id` / agent name: every invocation of one session **shares the same directory**, and it is not deleted at the end of a turn, so files written by one turn are still there for the next. The whole tree is removed when the process exits. While the process runs, session workspaces left **idle for more than 6 hours** are reaped, which bounds disk growth in a long-lived server. A turn hands the reaping to a background thread as it starts and does not wait for it; a workspace that a running turn is using is never removed, and idle time counts from the end of the session's last turn.
 
 A tool never has to derive that path: `current_workspace()` returns the workspace of the turn that is calling it, with nothing configured — see [The workspace is the data plane](#the-workspace-is-the-data-plane) below.
 
@@ -387,13 +387,29 @@ Four more variables tune the Responses→Chat shim. These are not part of the ov
 | `CODEX_SHIM_START_TIMEOUT` | `10` | Seconds to wait for the shim's local HTTP server to come up. On timeout the startup fails loudly instead of leaving Codex unable to connect. |
 | `CODEX_SHIM_CACHE_MAX` | `8` | Cap on cached shim instances per process (keyed by backend address + credential), bounding servers and ports in a multi-tenant process. |
 
-Three more variables size the thread store. They are not part of the override rule either; see [Limitations](#limitations):
+Five more variables configure the thread store. They are not part of the override rule either. The size caps are described in [Limitations](#limitations), the cleanup settings under [Thread record cleanup](#thread-record-cleanup) below:
 
 | Variable | Default | Notes |
 | :--- | :--- | :--- |
 | `VEADK_CODEX_MAX_ROLLOUT_BYTES` | `33554432` (32 MiB) | Size cap for one thread's rollout, in bytes; past it the rollout is not saved. |
 | `VEADK_CODEX_MEMORY_STORE_MAX_BYTES` | `268435456` (256 MiB) | Total byte cap of the in-process thread store used with the `local` short-term memory backend; least-recently-used threads are evicted beyond it. |
 | `VEADK_CODEX_MEMORY_STORE_MAX_RECORDS` | `10000` | Record cap of the same in-process thread store. |
+| `VEADK_CODEX_THREAD_CLEANUP` | `off` | Switch for the automatic cleanup of database thread records (the `veadk_codex_threads` table): `off` deletes nothing; `dry-run` only counts the expired records and logs the number; `delete` deletes them. An invalid value keeps the cleanup off and logs a warning. Applies only to the database short-term memory backends (`sqlite`, `mysql`, `postgresql`). |
+| `VEADK_CODEX_THREAD_IDLE_TTL_SECONDS` | `2592000` (30 days) | How long a thread record is kept after its last write, in seconds: a record not written for longer than this is expired. Used only when `VEADK_CODEX_THREAD_CLEANUP` is not `off`; a value below `86400` (24 hours) is a configuration error and keeps the cleanup off. |
+
+#### Thread record cleanup
+
+Thread records in a database never go away on their own, so in a long-running deployment the `veadk_codex_threads` table keeps growing. When that is a problem, switch on the automatic cleanup with `VEADK_CODEX_THREAD_CLEANUP`:
+
+- **Trigger**: a run is requested in the background right after a turn saved its thread record; the turn does not wait for it. A process runs the cleanup at most once every 6 hours, and only one run goes on at a time. Several processes may clean the same table at once.
+- **Scope**: only records not written for longer than the retention time are touched. They are read in pages by primary key and deleted in batches of 100, each in its own transaction, at most 1000 records per run, with a short pause after each batch so the database is never occupied for long. The write time is checked again when deleting, so a record written after the run began is kept. On SQLite the reads also go 50 rows at a time by primary key, each a read-only transaction.
+- **Errors**: when a step fails, a warning is logged and the run stops there; the turn is not affected. Batches already deleted stay deleted, and the remaining records are left for the next run.
+- **Logs**: `codex_thread_cleanup` records the mode, the number of expired records, the number deleted and the duration; `codex_thread_cleanup_failed` means a run failed; `codex_thread_cleanup_config_invalid` means the switch or the retention time is not valid.
+- **Rollout**: start with `dry-run` and check in the logs that the number of expired records is what you expect, then switch to `delete`.
+
+Only the thread record is deleted. The conversation itself is in the session's events, not in this table; when the session is used again, the runtime starts a new thread from those events, and the model no longer has the earlier Codex-native context. One exception: a session that comes back while a cleanup run is going on loses that turn's rollout. The runtime only logs a `codex_thread_save_conflict` warning, and the next turn starts a new thread.
+
+Separately, the rollout is saved without the event records Codex writes for its user interface (`event_msg` / `item_completed`). Such a record only repeats what was already saved: it is not read when the thread is resumed and is not part of the model's context, so the conversation history the model sees is unchanged.
 
 ### Codex runtime architecture
 

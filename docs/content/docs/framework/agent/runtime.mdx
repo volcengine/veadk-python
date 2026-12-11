@@ -215,7 +215,7 @@ await Runner(agent=agent).run(
 
 #### Workspace 生命周期
 
-默认情况下，workspace 由 `app_name` / `user_id` / `session_id` / agent 名四元组定位：同一 Session 的多次调用**共享同一目录**，回合结束后不会删除，因此上一轮写下的文件下一轮仍然可见。进程退出时整棵目录树被清理；进程存活期间，**空闲超过 6 小时**的 Session workspace 会在下一次创建 workspace 时被顺带回收，以限制长期运行的服务进程的磁盘增长。
+默认情况下，workspace 由 `app_name` / `user_id` / `session_id` / agent 名四元组定位：同一 Session 的多次调用**共享同一目录**，回合结束后不会删除，因此上一轮写下的文件下一轮仍然可见。进程退出时整棵目录树被清理。进程存活期间，**空闲超过 6 小时**的 Session workspace 会被回收，以限制长期运行的服务进程的磁盘增长。回收在回合开始时交给后台线程执行，回合不等待它；正在被回合使用的目录不会被删除，空闲时间从该 Session 最后一个回合结束时算起。
 
 工具不需要自己推导这个路径：不做任何配置，`current_workspace()` 就会返回当前调用它的这一轮的 workspace，见下方 [Workspace 是数据面](#workspace-是数据面)。
 
@@ -355,13 +355,29 @@ Codex 自带一份约 20KB、针对自身工具链（`apply_patch`、`update_pla
 | `CODEX_SHIM_START_TIMEOUT` | `10` | 等待 shim 的本地 HTTP 服务起来的秒数；超时即判定启动失败并明确报错，而不是让 Codex 一直连不上。 |
 | `CODEX_SHIM_CACHE_MAX` | `8` | 进程内缓存的 shim 实例上限（按后端地址+凭证区分），用于限制多租户进程里的服务与端口数量。 |
 
-另有三个 thread 存储的容量参数，同样不参与覆盖规则，含义见 [限制](#限制)：
+另有五个 thread 存储的参数，同样不参与覆盖规则。容量参数的含义见 [限制](#限制)，清理参数见下方 [thread 记录清理](#thread-记录清理)：
 
 | 环境变量 | 默认值 | 说明 |
 | :--- | :--- | :--- |
 | `VEADK_CODEX_MAX_ROLLOUT_BYTES` | `33554432`（32 MiB） | 单个 thread rollout 的大小上限（字节），超过后不再保存。 |
 | `VEADK_CODEX_MEMORY_STORE_MAX_BYTES` | `268435456`（256 MiB） | 短期记忆使用 `local` 后端时，进程内 thread 存储的总字节上限，超出后按最近最少使用淘汰。 |
 | `VEADK_CODEX_MEMORY_STORE_MAX_RECORDS` | `10000` | 同上，进程内 thread 存储的记录数上限。 |
+| `VEADK_CODEX_THREAD_CLEANUP` | `off` | 数据库中 thread 记录（`veadk_codex_threads` 表）的自动清理开关：`off` 不清理；`dry-run` 只统计并记录到期记录的数量；`delete` 删除到期记录。取值不合法时清理保持关闭，并记录 warning。只对使用数据库的短期记忆后端（`sqlite`、`mysql`、`postgresql`）生效。 |
+| `VEADK_CODEX_THREAD_IDLE_TTL_SECONDS` | `2592000`（30 天） | thread 记录的空闲保留时长（秒）：超过该时长没有写入的记录视为到期。只在 `VEADK_CODEX_THREAD_CLEANUP` 不是 `off` 时生效；小于 `86400`（24 小时）视为配置错误，清理保持关闭。 |
+
+#### thread 记录清理
+
+数据库中的 thread 记录不会自行消失，长期运行时 `veadk_codex_threads` 表会持续增长。需要时，用 `VEADK_CODEX_THREAD_CLEANUP` 开启自动清理：
+
+- **触发**：回合成功写入 thread 记录后，在后台触发一次清理，回合不等待清理。每个进程最多每 6 小时运行一次，同一时刻只有一个清理在运行。多个进程同时清理同一张表也是安全的。
+- **范围**：只处理超过保留时长没有写入的记录。记录按主键分页读取，每批 100 条按主键删除并单独提交，每次运行最多处理 1000 条，每批之后有短暂停顿，不会长时间占用数据库。删除时会再次检查写入时间，清理开始后才写入的记录会被保留。在 SQLite 上，读取同样按主键分成每次 50 条的小段，每段都是只读事务。
+- **出错**：任一步骤出错时记录 warning 并停止本次清理，不影响回合。已删除的批次保持删除，其余记录留到下一次清理。
+- **日志**：`codex_thread_cleanup` 记录运行模式、到期数量、删除数量和耗时；`codex_thread_cleanup_failed` 表示清理出错；`codex_thread_cleanup_config_invalid` 表示开关或保留时长配置不合法。
+- **上线步骤**：先把开关设为 `dry-run`，根据日志确认到期记录的数量符合预期，再改为 `delete`。
+
+被删除的只是 thread 记录。会话的对话内容保存在 Session 的事件中，不在这张表里；会话再次使用时，运行时会依据 Session 的事件新开 thread，模型不再带有之前的 Codex 原生上下文。有一种例外：会话恰好在清理运行期间恢复时，这一轮的 rollout 不会被保存，运行时只记录一条 `codex_thread_save_conflict` warning，下一轮会新开 thread。
+
+另外，保存 rollout 时会去掉 Codex 为界面显示写入的事件记录（`event_msg` / `item_completed`）。这类记录只是已保存内容的副本，恢复 thread 时不读取，也不参与模型上下文，因此模型看到的对话历史不受影响。
 
 ### Codex 运行架构
 

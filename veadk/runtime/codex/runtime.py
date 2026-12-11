@@ -41,8 +41,10 @@ from __future__ import annotations
 import asyncio
 import atexit
 import contextlib
+import dataclasses
 import enum
 import hashlib
+import itertools
 import json
 import os
 import shutil
@@ -94,9 +96,11 @@ from veadk.runtime.codex.private_dirs import WORKSPACE_ROOT_PREFIX
 from veadk.runtime.codex.private_dirs import create_owned_root
 from veadk.runtime.codex.proxy import get_shim
 from veadk.runtime.codex.proxy import shutdown_shims
+from veadk.runtime.codex.rollout_io import drop_ui_event_records
 from veadk.runtime.codex.rollout_io import export_rollout
 from veadk.runtime.codex.rollout_io import import_rollout
 from veadk.runtime.codex.skills import sync_skills_to_codex_home
+from veadk.runtime.codex import thread_cleanup
 from veadk.runtime.codex.thread_store import CodexThreadStore
 from veadk.runtime.codex.thread_store import ThreadKey
 from veadk.runtime.codex.thread_store import ThreadRecord
@@ -217,8 +221,33 @@ _WORKSPACE_REAP_INTERVAL_SECONDS = 600.0
 # thousands of stale sessions is drained over several passes instead of
 # occupying a worker thread for an unbounded time.
 _WORKSPACE_REAP_MAX_PER_PASS = 16
-_last_workspace_reap_at = 0.0
+# A pass also stops once it has run for this long, so that one huge tree
+# cannot hold a worker thread (and delay the passes after it) for long.
+_WORKSPACE_REAP_TIME_BUDGET_SECONDS = 1.0
+# When the last pass started, on ``time.monotonic()``. A fresh sandbox counts
+# that clock from its own start (seen on the AgentKit runtime), so ``0.0`` as
+# "no pass yet" made the first pass wait for the clock to reach the interval.
+_WORKSPACE_REAP_NEVER = float("-inf")
+_last_workspace_reap_at = _WORKSPACE_REAP_NEVER
 _workspace_reap_lock = threading.Lock()
+# Whether a pass is queued or running on a worker thread. One at a time.
+_workspace_reap_running = False
+# Whether the last pass stopped before the end of the listing, which means
+# removable workspaces are still waiting. Such a pass is not worth waiting
+# the interval for: the next request starts the follow-up pass at once.
+_workspace_reap_truncated = False
+# Session workspaces that running turns are using, with the number of turns
+# using each. Read and written under `_WORKSPACE_USE_LOCK` only.
+_WORKSPACE_USE_LOCK = threading.Lock()
+_workspaces_in_use: dict[str, int] = {}
+# A workspace is removed in two steps: it is renamed to
+# ``<name><marker><n>`` and only then deleted. The rename happens under
+# `_WORKSPACE_USE_LOCK`, the same lock a turn start takes, so a turn either
+# registers its directory first, and the reaper leaves it alone, or finds the
+# name free and creates a fresh directory. A turn never works in a directory
+# that is being deleted, whatever happens to the deletion.
+_REAPING_MARKER = ".veadk-reaping-"
+_reaping_seq = itertools.count()
 
 
 def _ensure_session_workspace_root() -> str:
@@ -409,9 +438,13 @@ class CodexRuntime(BaseRuntime):
                     api_base, api_key, extra_headers=_model_extra_headers(agent)
                 )
             )
-            workspace, workspace_created = _prepare_workspace_state(runtime_config, ctx)
+            workspace, workspace_created = _prepare_workspace_state(
+                runtime_config, ctx, in_use=True
+            )
+            # Released with the turn's other resources on every exit path.
+            lock_stack.callback(_release_workspace, workspace)
             _check_setup_deadline()
-            await _await_setup(_maybe_reap_workspaces(runtime_config))
+            _maybe_reap_workspaces(runtime_config)
             codex_home = _prepare_codex_home(
                 route,
                 model,
@@ -2012,6 +2045,12 @@ async def _save_thread(
                 ctx.invocation_id,
             )
             return None
+        # UI event records only repeat what the thread persisted; a resumed
+        # thread does not read them. See `drop_ui_event_records`.
+        rollout = dataclasses.replace(
+            rollout,
+            data=await asyncio.to_thread(drop_ui_event_records, rollout.data),
+        )
         version = await store.save(
             key,
             thread_id,
@@ -2021,6 +2060,7 @@ async def _save_thread(
             covered_invocation_id=ctx.invocation_id,
         )
         codex_metrics.record_save("saved")
+        thread_cleanup.request_cleanup(store)
         return version
     except RolloutTooLarge as e:
         # Every later save of this thread would be refused too, while the
@@ -2367,9 +2407,28 @@ def _prepare_workspace(
 
 
 def _prepare_workspace_state(
-    runtime_config: CodexRuntimeConfig, ctx: InvocationContext
+    runtime_config: CodexRuntimeConfig,
+    ctx: InvocationContext,
+    *,
+    in_use: bool = False,
 ) -> tuple[str, bool]:
-    """Return the workspace and whether this invocation created its directory."""
+    """Return the workspace and whether this invocation created its directory.
+
+    With ``in_use`` the workspace is also registered as used by a running turn
+    until :func:`_release_workspace` is called for it, which keeps the reaper
+    from deleting it however long the turn runs. Creating, refreshing and
+    registering a directory happen under the lock the reaper takes to claim
+    one, so the two never interleave on the same directory.
+
+    Args:
+        runtime_config (CodexRuntimeConfig): Resolved runtime configuration.
+        ctx (InvocationContext): The invocation being served.
+        in_use (bool): Whether a turn is about to work in the workspace.
+
+    Returns:
+        tuple[str, bool]: Absolute path to the workspace directory, and
+            whether this call created it.
+    """
     root = runtime_config.workspace_root
     if root and runtime_config.reuse_workspace:
         created = not Path(root).is_dir()
@@ -2391,80 +2450,183 @@ def _prepare_workspace_state(
     base = Path(root or _ensure_session_workspace_root())
     base.mkdir(parents=True, exist_ok=True)
     workspace = base / f"{safe_id or 'session'}-{digest}"
-    created = not workspace.is_dir()
-    workspace.mkdir(mode=0o700, parents=True, exist_ok=True)
-    os.chmod(workspace, 0o700)
-    # Mark the session active so the reaper keeps it for another TTL window.
-    os.utime(workspace)
+    with _WORKSPACE_USE_LOCK:
+        created = not workspace.is_dir()
+        workspace.mkdir(mode=0o700, parents=True, exist_ok=True)
+        os.chmod(workspace, 0o700)
+        # Mark the session active so the reaper keeps it for another TTL window.
+        os.utime(workspace)
+        if in_use:
+            key = str(workspace)
+            _workspaces_in_use[key] = _workspaces_in_use.get(key, 0) + 1
     return str(workspace), created
 
 
-async def _maybe_reap_workspaces(runtime_config: CodexRuntimeConfig) -> None:
-    """Run the idle-workspace reaper off the event loop, at most periodically.
+def _release_workspace(workspace: str) -> None:
+    """End one turn's use of ``workspace``; the reaper may remove it once idle.
 
-    The reaper is all blocking syscalls — ``iterdir``, ``stat`` and recursive
-    ``rmtree`` — and it used to run inline in :func:`_prepare_workspace`, before
-    the invocation's first ``await``. In a server that stalled *every* other
-    in-flight turn once per invocation. It now runs in a worker thread, no more
-    than once per :data:`_WORKSPACE_REAP_INTERVAL_SECONDS`, and removes at most
-    :data:`_WORKSPACE_REAP_MAX_PER_PASS` trees per pass.
+    Idempotent, and a no-op for a workspace that is not in use. The idle time
+    of the directory starts here rather than at the turn's start, so a turn
+    that outlasts the idle TTL does not leave its session's directory due for
+    removal the moment it ends.
+    """
+    with _WORKSPACE_USE_LOCK:
+        uses = _workspaces_in_use.get(workspace, 0)
+        if uses == 0:
+            return
+        if uses > 1:
+            _workspaces_in_use[workspace] = uses - 1
+            return
+        del _workspaces_in_use[workspace]
+        try:
+            os.utime(workspace)
+        except OSError:
+            # Removed by someone else: there is no directory left to keep.
+            pass
+
+
+def _maybe_reap_workspaces(
+    runtime_config: CodexRuntimeConfig,
+) -> asyncio.Future[None] | None:
+    """Hand one reaper pass to a worker thread, without waiting for it.
+
+    The pass is all blocking syscalls, so it never runs on the event loop, and
+    the turn that requests it does not wait for it: its start is not delayed
+    by directory removal. A pass starts only when none is running and either
+    the last one stopped early (work is left) or
+    :data:`_WORKSPACE_REAP_INTERVAL_SECONDS` has passed since the last one.
 
     Only the process-owned root is ever reaped: a caller-supplied
-    ``workspace_root`` may hold data this runtime does not own.
+    `workspace_root` may hold data this runtime does not own.
 
     Args:
         runtime_config (CodexRuntimeConfig): Resolved runtime configuration.
+
+    Returns:
+        asyncio.Future | None: The running pass, or None when no pass started.
+            The pass never raises: a failure is logged as a warning instead.
     """
-    global _last_workspace_reap_at
+    global _last_workspace_reap_at, _workspace_reap_running
     if runtime_config.workspace_root:
-        return
+        return None
     # Read, never create: with no root yet there is nothing to reap, and
     # materializing one here would reintroduce exactly the stray directory the
     # lazy root exists to avoid.
     root = _session_workspace_root
     if root is None:
-        return
+        return None
+    loop = asyncio.get_running_loop()
     now = time.monotonic()
     with _workspace_reap_lock:
-        if now - _last_workspace_reap_at < _WORKSPACE_REAP_INTERVAL_SECONDS:
-            return
+        if _workspace_reap_running:
+            return None
+        if not _workspace_reap_truncated and (
+            now - _last_workspace_reap_at < _WORKSPACE_REAP_INTERVAL_SECONDS
+        ):
+            return None
+        _workspace_reap_running = True
         _last_workspace_reap_at = now
+    return loop.run_in_executor(None, _reap_in_worker, Path(root))
+
+
+def _reap_in_worker(base: Path) -> None:
+    """Run one pass on a worker thread and always let the next pass start."""
+    global _workspace_reap_running, _workspace_reap_truncated
+    truncated = False
     try:
-        await asyncio.to_thread(_reap_idle_workspaces, Path(root))
+        truncated = _reap_idle_workspaces(base)
     except Exception:  # noqa: BLE001 - housekeeping must never fail a turn
         logger.warning("codex_workspace_reap_failed")
+    finally:
+        with _workspace_reap_lock:
+            _workspace_reap_truncated = truncated
+            _workspace_reap_running = False
 
 
-def _reap_idle_workspaces(base: Path) -> None:
+def _reap_idle_workspaces(base: Path) -> bool:
     """Delete session workspaces untouched for the idle TTL.
 
-    Best-effort: a workspace that cannot be inspected or removed is left in
-    place rather than failing the invocation. Runs on a worker thread; see
-    :func:`_maybe_reap_workspaces`.
+    Best-effort: a workspace that cannot be inspected, claimed or removed is
+    left where it is and tried again by a later pass. One pass deletes at most
+    :data:`_WORKSPACE_REAP_MAX_PER_PASS` workspaces and takes at most about
+    :data:`_WORKSPACE_REAP_TIME_BUDGET_SECONDS`. A directory left over from an
+    earlier pass (see :data:`_REAPING_MARKER`) is finished first, whatever its
+    age.
 
     Args:
         base (Path): The process-owned session workspace root to scan.
+
+    Returns:
+        bool: Whether the pass stopped before the end of the listing, meaning
+            that removable workspaces may still be waiting.
     """
     cutoff = time.time() - _WORKSPACE_IDLE_TTL_SECONDS
     try:
         entries = list(base.iterdir())
-    except OSError:
-        return
+    except OSError as e:
+        logger.warning("codex_workspace_reap_failed error_type=%s", type(e).__name__)
+        return False
+    # Counted from after the listing: it is the removals the budget bounds,
+    # and a pass must always get to its first one.
+    started = time.monotonic()
     reaped = 0
     for entry in entries:
-        if reaped >= _WORKSPACE_REAP_MAX_PER_PASS:
+        if reaped >= _WORKSPACE_REAP_MAX_PER_PASS or (
+            time.monotonic() - started >= _WORKSPACE_REAP_TIME_BUDGET_SECONDS
+        ):
             logger.info(
-                "codex_workspace_reap_truncated limit=%d", _WORKSPACE_REAP_MAX_PER_PASS
+                "codex_workspace_reap_truncated removed=%d limit=%d",
+                reaped,
+                _WORKSPACE_REAP_MAX_PER_PASS,
             )
-            return
-        try:
-            if not entry.is_dir() or entry.stat().st_mtime >= cutoff:
-                continue
-        except OSError:
+            return True
+        target = _claim_for_removal(entry, cutoff)
+        if target is None:
             continue
-        shutil.rmtree(entry, ignore_errors=True)
+        shutil.rmtree(target, ignore_errors=True)
+        if target.exists():
+            # Not counted: it is retried by a later pass, and a directory
+            # that can never be removed must not keep passes coming.
+            continue
         reaped += 1
-        logger.info("codex_workspace_reaped workspace=%s", entry.name)
+        logger.info(
+            "codex_workspace_reaped workspace=%s",
+            entry.name.split(_REAPING_MARKER)[0],
+        )
+    return False
+
+
+def _claim_for_removal(entry: Path, cutoff: float) -> Path | None:
+    """Take a directory out of the reaper's way so it can be deleted.
+
+    Args:
+        entry (Path): One direct child of the session workspace root.
+        cutoff (float): Directories modified at or after this are still active.
+
+    Returns:
+        Path | None: The directory to delete, or None when ``entry`` must be
+            kept: it is not a directory the runtime created, it was modified
+            recently, a turn is using it, or it changed while examined.
+    """
+    try:
+        # A symlink is never followed, and neither is anything but a directory.
+        if entry.is_symlink() or not entry.is_dir():
+            return None
+        if _REAPING_MARKER in entry.name:
+            return entry
+    except OSError:
+        return None  # gone or not to be inspected since the listing
+    with _WORKSPACE_USE_LOCK:
+        try:
+            if entry.stat().st_mtime >= cutoff or str(entry) in _workspaces_in_use:
+                return None
+            target = entry.with_name(
+                f"{entry.name}{_REAPING_MARKER}{next(_reaping_seq)}"
+            )
+            os.rename(entry, target)
+        except OSError:
+            return None
+    return target
 
 
 def _start_call_llm_span() -> "Span | None":

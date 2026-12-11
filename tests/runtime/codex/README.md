@@ -7,6 +7,9 @@
 | `test_codex_runtime.py` | no | yes |
 | `test_codex_shim_rounds.py` | no | yes |
 | `test_codex_tracing.py` | no (a stub SDK is installed) | yes |
+| `test_codex_workspace_reaper.py` | no (a stub SDK is installed) | yes |
+| `test_codex_rollout_ui_events.py` | no (a stub SDK is installed) | yes |
+| `test_codex_thread_cleanup.py` | no (a stub SDK is installed) | yes, except the MySQL and PostgreSQL cases, which skip without their URLs |
 | `../differential/` | no (a stub SDK is installed) | yes |
 | `test_codex_runtime_sdk.py` | **yes** (`pytest.importorskip`) | **no — silently skipped** |
 | `test_codex_sdk_protocol.py` | **yes** (`pytest.importorskip`) | **no — silently skipped** |
@@ -54,7 +57,9 @@ named Colima profile, use its context name from `docker context ls` instead
 
 Set `VEADK_TEST_MYSQL_URL` and `VEADK_TEST_POSTGRES_URL` to the databases'
 published host ports before running the tests. Selecting a Docker context
-does not set these URLs; without them, the corresponding database cases skip
+does not set these URLs; without them, the corresponding database cases skip.
+`test_codex_thread_cleanup.py` also runs its cleanup cases against both
+servers when the URLs are set.
 
 ## Why the differential suite still runs without the SDK
 
