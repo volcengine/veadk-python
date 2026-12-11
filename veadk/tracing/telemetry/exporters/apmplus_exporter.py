@@ -12,6 +12,7 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
+import os
 from collections.abc import Sequence
 from typing import Any
 
@@ -228,10 +229,20 @@ class APMPlusExporter(BaseExporter):
         self._exporter = _APMPlusSpanExporter(self.config.endpoint, self.headers)
         self.processor = BatchSpanProcessor(self._exporter)
 
+        metric_resource = self.resource_attributes
+        runtime_service = os.getenv("OTEL_SERVICE_NAME")
+        if (
+            runtime_service
+            and "service_name" not in self.config.model_fields_set
+            and "otel_exporter_service_name"
+            not in settings.apmplus_config.model_fields_set
+        ):
+            metric_resource = {**metric_resource, "service.name": runtime_service}
+
         ensure_apmplus_meter_provider(
             endpoint=self.config.endpoint,
             headers=self.headers,
-            resource_attributes=self.resource_attributes,
+            resource_attributes=metric_resource,
         )
 
     @override

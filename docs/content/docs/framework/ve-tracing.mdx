@@ -89,7 +89,7 @@ python agent.py
 
 VeADK 的 APMPlus exporter 也会把这五个请求头的有效值写入每条 span 的同名标签。设置 `MODEL_AGENT_CLIENT_REQ_ID` 后，可在 APMPlus 按 `X-Client-Request-Id` 检索，再用 `ListSpan` 查看各条 span 的 `Tags`。标签区分大小写。
 
-VeADK 记录 Portal 指标时会附加 `user_agent`、`x_client_request_id`、`veadk_source`、`veadk_version`、`x_is_encrypted` 五个维度。应用或 Runtime 自建 OpenTelemetry MeterProvider 时也能采集到这些维度。例如，在 PromQL 中查询 `gen_ai_client_token_usage_sum` 时，可以按 `veadk_source` 和 `gen_ai_token_type` 分组。指标写入哪个后端取决于当前配置的导出链路。
+VeADK 记录 Portal 指标时会附加 `user_agent`、`x_client_request_id`、`veadk_source`、`veadk_version`、`x_is_encrypted` 五个维度。应用或 Runtime 自建 OpenTelemetry MeterProvider 时也能采集到这些维度。例如，在 PromQL 中查询 `gen_ai_client_token_usage_sum` 时，可以按 `veadk_source` 和 `gen_ai_token_type` 分组。指标写入哪个后端取决于当前配置的导出链路。VeADK 创建 APMPlus MeterProvider 时，指标优先使用显式配置的 APMPlus 服务名，其次使用 `OTEL_SERVICE_NAME`，缺省为 `veadk_tracing`。
 
 ### 准备工作
 

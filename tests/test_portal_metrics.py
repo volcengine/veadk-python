@@ -27,6 +27,7 @@ from opentelemetry.sdk import metrics as metrics_sdk
 from opentelemetry.sdk.metrics.export import InMemoryMetricReader
 from opentelemetry.util._once import Once
 
+from veadk.configs.tracing_configs import APMPlusConfig
 from veadk.consts import default_request_headers
 from veadk.tools.skills_tools.skills_tool import SkillsTool
 from veadk.tracing.telemetry import portal_metrics, telemetry
@@ -313,6 +314,59 @@ def test_apmplus_installs_global_provider_when_none_exists(
         "headers": {"x-byteapm-appkey": "test"},
         "insecure": True,
     }
+
+
+@pytest.mark.parametrize(
+    ("runtime_name", "configured_name", "exporter_name", "metric_name", "trace_name"),
+    [
+        ("runtime", None, None, "runtime", "veadk_tracing"),
+        ("runtime", "configured", None, "configured", "configured"),
+        ("runtime", "veadk_tracing", None, "veadk_tracing", "veadk_tracing"),
+        ("runtime", "configured", "exporter", "exporter", "exporter"),
+        ("runtime", None, "veadk_tracing", "veadk_tracing", "veadk_tracing"),
+        (None, None, None, "veadk_tracing", "veadk_tracing"),
+        ("", None, None, "veadk_tracing", "veadk_tracing"),
+    ],
+)
+def test_apmplus_metric_service_name(
+    fresh_global_meter_provider,
+    monkeypatch,
+    runtime_name,
+    configured_name,
+    exporter_name,
+    metric_name,
+    trace_name,
+):
+    for key, value in (
+        ("OTEL_SERVICE_NAME", runtime_name),
+        ("OBSERVABILITY_OPENTELEMETRY_APMPLUS_SERVICE_NAME", configured_name),
+    ):
+        if value is None:
+            monkeypatch.delenv(key, raising=False)
+        else:
+            monkeypatch.setenv(key, value)
+    monkeypatch.setattr(
+        apmplus_exporter_module.settings, "apmplus_config", APMPlusConfig()
+    )
+    reader = InMemoryMetricReader()
+    monkeypatch.setattr(
+        apmplus_exporter_module,
+        "PeriodicExportingMetricReader",
+        lambda exporter: reader,
+    )
+    overrides = {"service_name": exporter_name} if exporter_name is not None else {}
+    exporter = APMPlusExporter(
+        config=APMPlusExporterConfig(
+            endpoint="http://localhost:4319", app_key="test", **overrides
+        )
+    )
+    try:
+        metrics_api.get_meter("test").create_counter("calls").add(1)
+        resource = reader.get_metrics_data().resource_metrics[0].resource
+        assert resource.attributes["service.name"] == metric_name
+        assert exporter.resource_attributes["service.name"] == trace_name
+    finally:
+        exporter.processor.shutdown()
 
 
 def test_apmplus_trace_and_metric_export_headers(
