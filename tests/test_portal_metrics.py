@@ -27,6 +27,7 @@ from opentelemetry.sdk import metrics as metrics_sdk
 from opentelemetry.sdk.metrics.export import InMemoryMetricReader
 from opentelemetry.util._once import Once
 
+from veadk.configs.tracing_configs import APMPlusConfig
 from veadk.consts import default_request_headers
 from veadk.tools.skills_tools.skills_tool import SkillsTool
 from veadk.tracing.telemetry import portal_metrics, telemetry
@@ -218,6 +219,45 @@ def test_missing_usage_does_not_record_token_metrics(fresh_global_meter_provider
     assert reader.get_metrics_data() is None
 
 
+def test_portal_measurements_have_dimensions_with_runtime_owned_provider(
+    fresh_global_meter_provider, monkeypatch
+):
+    monkeypatch.setenv("MODEL_AGENT_CLIENT_REQ_ID", "agentkit/managed-test")
+    monkeypatch.setenv("MODEL_AGENT_ENCRYPTED", "false")
+    recorder = PortalMetricRecorder()
+    reader = InMemoryMetricReader()
+    metrics_api.set_meter_provider(metrics_sdk.MeterProvider(metric_readers=[reader]))
+    recorder.record_call_llm(
+        SimpleNamespace(agent=SimpleNamespace(), run_config=None),
+        "event",
+        LlmRequest(model="test-model"),
+        LlmResponse(
+            usage_metadata=types.GenerateContentResponseUsageMetadata(
+                prompt_token_count=23, candidates_token_count=7
+            )
+        ),
+    )
+    expected = {
+        "user_agent": f"VeADK/{VERSION}",
+        "x_client_request_id": "agentkit/managed-test",
+        "veadk_source": "veadk",
+        "veadk_version": VERSION,
+        "x_is_encrypted": "false",
+    }
+    data = reader.get_metrics_data()
+    tokens = {}
+    for resource in data.resource_metrics:
+        for scope in resource.scope_metrics:
+            for metric in scope.metrics:
+                for point in metric.data.data_points:
+                    assert point.attributes.items() >= expected.items()
+                    assert "veadk.tracing.telemetry.timing" not in point.attributes
+                    if metric.name == "gen_ai.client.token.usage":
+                        assert point.attributes["gen_ai_response_model"] == "test-model"
+                        tokens[point.attributes["gen_ai_token_type"]] = point.sum
+    assert tokens == {"input": 23, "output": 7}
+
+
 def test_apmplus_reuses_preconfigured_global_provider(
     fresh_global_meter_provider,
     monkeypatch,
@@ -230,7 +270,7 @@ def test_apmplus_reuses_preconfigured_global_provider(
 
     monkeypatch.setattr(
         apmplus_exporter_module,
-        "OTLPMetricExporter",
+        "_APMPlusMetricExporter",
         fail_if_exporter_is_created,
     )
 
@@ -251,9 +291,9 @@ def test_apmplus_installs_global_provider_when_none_exists(
     reader = InMemoryMetricReader()
     exporter_kwargs = {}
     monkeypatch.setattr(
-        apmplus_exporter_module,
-        "OTLPMetricExporter",
-        lambda **kwargs: exporter_kwargs.update(kwargs) or object(),
+        apmplus_exporter_module.OTLPMetricExporter,
+        "__init__",
+        lambda self, **kwargs: exporter_kwargs.update(kwargs),
     )
     monkeypatch.setattr(
         apmplus_exporter_module,
@@ -276,6 +316,59 @@ def test_apmplus_installs_global_provider_when_none_exists(
     }
 
 
+@pytest.mark.parametrize(
+    ("runtime_name", "configured_name", "exporter_name", "metric_name", "trace_name"),
+    [
+        ("runtime", None, None, "runtime", "veadk_tracing"),
+        ("runtime", "configured", None, "configured", "configured"),
+        ("runtime", "veadk_tracing", None, "veadk_tracing", "veadk_tracing"),
+        ("runtime", "configured", "exporter", "exporter", "exporter"),
+        ("runtime", None, "veadk_tracing", "veadk_tracing", "veadk_tracing"),
+        (None, None, None, "veadk_tracing", "veadk_tracing"),
+        ("", None, None, "veadk_tracing", "veadk_tracing"),
+    ],
+)
+def test_apmplus_metric_service_name(
+    fresh_global_meter_provider,
+    monkeypatch,
+    runtime_name,
+    configured_name,
+    exporter_name,
+    metric_name,
+    trace_name,
+):
+    for key, value in (
+        ("OTEL_SERVICE_NAME", runtime_name),
+        ("OBSERVABILITY_OPENTELEMETRY_APMPLUS_SERVICE_NAME", configured_name),
+    ):
+        if value is None:
+            monkeypatch.delenv(key, raising=False)
+        else:
+            monkeypatch.setenv(key, value)
+    monkeypatch.setattr(
+        apmplus_exporter_module.settings, "apmplus_config", APMPlusConfig()
+    )
+    reader = InMemoryMetricReader()
+    monkeypatch.setattr(
+        apmplus_exporter_module,
+        "PeriodicExportingMetricReader",
+        lambda exporter: reader,
+    )
+    overrides = {"service_name": exporter_name} if exporter_name is not None else {}
+    exporter = APMPlusExporter(
+        config=APMPlusExporterConfig(
+            endpoint="http://localhost:4319", app_key="test", **overrides
+        )
+    )
+    try:
+        metrics_api.get_meter("test").create_counter("calls").add(1)
+        resource = reader.get_metrics_data().resource_metrics[0].resource
+        assert resource.attributes["service.name"] == metric_name
+        assert exporter.resource_attributes["service.name"] == trace_name
+    finally:
+        exporter.processor.shutdown()
+
+
 def test_apmplus_trace_and_metric_export_headers(
     fresh_global_meter_provider, monkeypatch
 ):
@@ -292,7 +385,9 @@ def test_apmplus_trace_and_metric_export_headers(
             apmplus_exporter_module.OTLPSpanExporter, "__init__", return_value=None
         ) as span_transport,
         patch.object(apmplus_exporter_module.OTLPSpanExporter, "shutdown"),
-        patch.object(apmplus_exporter_module, "OTLPMetricExporter") as metric_transport,
+        patch.object(
+            apmplus_exporter_module.OTLPMetricExporter, "__init__", return_value=None
+        ) as metric_transport,
     ):
         exporter = APMPlusExporter(
             config=APMPlusExporterConfig(
@@ -314,6 +409,85 @@ def test_apmplus_trace_and_metric_export_headers(
             "grpc.secondary_user_agent",
             f"VeADK/{VERSION}",
         ) in transport.call_args.kwargs["channel_options"]
+
+
+def test_apmplus_metric_points_include_public_header_dimensions(
+    fresh_global_meter_provider, monkeypatch
+):
+    def dimensions(point):
+        attrs = {attr.key: attr.value.string_value for attr in point.attributes}
+        assert len(attrs) == len(point.attributes)
+        return attrs
+
+    monkeypatch.setenv("MODEL_AGENT_CLIENT_REQ_ID", "agentkit/test-runtime")
+    monkeypatch.setenv("MODEL_AGENT_ENCRYPTED", "false")
+    with patch(
+        "opentelemetry.exporter.otlp.proto.grpc.metric_exporter.MetricsServiceStub"
+    ) as service:
+        exporter = APMPlusExporter(
+            config=APMPlusExporterConfig(
+                endpoint="http://localhost:4317", app_key="test", service_name="probe"
+            ),
+            headers={
+                "VEADK-SOURCE": "custom",
+                "user-agent": "test-agent",
+                "X-Extra": "extra",
+            },
+        )
+        exporter.processor.shutdown()
+        recorder = PortalMetricRecorder()
+        recorder.record_call_llm(
+            SimpleNamespace(agent=SimpleNamespace(), run_config=None),
+            "event",
+            LlmRequest(model="test-model"),
+            LlmResponse(
+                usage_metadata=types.GenerateContentResponseUsageMetadata(
+                    prompt_token_count=10, candidates_token_count=2
+                )
+            ),
+        )
+        # These measurements already belong to distinct series before export.
+        gauge = recorder.meter.create_gauge("test.series")
+        expected = {
+            "user_agent": "test-agent",
+            "x_client_request_id": "agentkit/test-runtime",
+            "veadk_source": "custom",
+            "veadk_version": VERSION,
+            "x_is_encrypted": "false",
+        }
+        for _ in range(2):
+            for source in ("a", "b"):
+                gauge.set(3, {"veadk_source": source})
+            assert recorder.provider.force_flush()
+            request = service.return_value.Export.call_args.kwargs["request"]
+            metrics = {
+                metric.name: metric
+                for resource in request.resource_metrics
+                for scope in resource.scope_metrics
+                for metric in scope.metrics
+            }
+            chat = metrics["gen_ai.chat.count"].sum.data_points
+            tokens = metrics["gen_ai.client.token.usage"].histogram.data_points
+            series = metrics["test.series"].gauge.data_points
+            assert [point.as_int for point in chat] == [1]
+            for point in [*chat, *tokens]:
+                attrs = dimensions(point)
+                assert attrs.items() >= expected.items()
+                assert attrs["gen_ai_response_model"] == "test-model"
+                assert attrs.keys().isdisjoint(
+                    {"veadk.tracing.telemetry.timing", "x-byteapm-appkey", "X-Extra"}
+                )
+            assert {dimensions(p)["gen_ai_token_type"]: p.sum for p in tokens} == {
+                "input": 10,
+                "output": 2,
+            }
+            assert len(series) == 2
+            observed = sorted(
+                (dimensions(p) for p in series), key=lambda attrs: attrs["veadk_source"]
+            )
+            assert observed == [
+                expected | {"veadk_source": source} for source in ("a", "b")
+            ]
 
 
 def test_apmplus_exporter_only_bootstraps_meter_provider(monkeypatch):

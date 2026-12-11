@@ -32,6 +32,8 @@ from opentelemetry.sdk.trace import TracerProvider
 from opentelemetry.sdk.trace.export import SimpleSpanProcessor
 from opentelemetry.sdk.trace.export.in_memory_span_exporter import InMemorySpanExporter
 
+from veadk.consts import default_request_headers
+from veadk.tracing.telemetry.header_attributes import metric_header_attributes
 from veadk.tracing.telemetry import portal_metrics, timing
 
 TPOT = portal_metrics.Meters.LLM_STREAMING_TIME_PER_OUTPUT_TOKEN
@@ -95,6 +97,7 @@ def test_tpot_excludes_usage_and_cleanup_tail_and_records_once(recorded):
     [point] = points(recorded)
     assert point.count == 1 and point.sum == pytest.approx(0.01)
     assert dict(point.attributes) == {
+        **metric_header_attributes(default_request_headers()),
         "gen_ai.request.model": "test",
         "gen_ai.operation.name": "chat",
     }

@@ -28,6 +28,8 @@ from opentelemetry.sdk.trace.export import SimpleSpanProcessor
 from opentelemetry.sdk.trace.export.in_memory_span_exporter import InMemorySpanExporter
 from opentelemetry.trace import NoOpTracer
 
+from veadk.consts import default_request_headers
+from veadk.tracing.telemetry.header_attributes import metric_header_attributes
 from veadk.tracing.telemetry import portal_metrics, timing
 
 TTFT = "gen_ai.chat_completions.streaming_time_to_first_token"
@@ -88,6 +90,7 @@ def test_ttft_seconds_are_recorded_once_without_usage(
     assert len(points) == 1
     assert (points[0].count, points[0].sum) == (1, 0.25)
     assert dict(points[0].attributes) == {
+        **metric_header_attributes(default_request_headers()),
         "gen_ai.request.model": "openai/test",
         "gen_ai.operation.name": "chat",
     }

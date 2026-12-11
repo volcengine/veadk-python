@@ -29,6 +29,11 @@ from opentelemetry import metrics as metrics_api
 from opentelemetry import trace
 from opentelemetry.metrics._internal import Meter
 
+from veadk.consts import default_request_headers
+from veadk.tracing.telemetry.header_attributes import (
+    VeADKMeterProvider,
+    metric_header_attributes,
+)
 from veadk.utils.logger import get_logger
 
 logger = get_logger(__name__)
@@ -244,15 +249,21 @@ class PortalMetricRecorder:
             Meters.GEN_AI_SKILL_LOAD_COUNT, unit="1"
         )
 
+    def _metric_dimensions(self) -> dict[str, str]:
+        provider = self.provider
+        if isinstance(provider, VeADKMeterProvider):
+            return provider.metric_attributes
+        return metric_header_attributes(default_request_headers())
+
     def record_skill_download(self, attributes: dict[str, str]) -> None:
         """Count skill download observations without affecting tool results."""
         with suppress(Exception):
-            self.skill_download_counter.add(1, attributes)
+            self.skill_download_counter.add(1, self._metric_dimensions() | attributes)
 
     def record_skill_load(self, attributes: dict[str, str]) -> None:
         """Count skill load observations without affecting tool results."""
         with suppress(Exception):
-            self.skill_load_counter.add(1, attributes)
+            self.skill_load_counter.add(1, self._metric_dimensions() | attributes)
 
     @property
     def provider(self) -> metrics_api.MeterProvider:
@@ -268,6 +279,7 @@ class PortalMetricRecorder:
             self.streaming_time_to_first_token.record(
                 duration,
                 attributes={
+                    **self._metric_dimensions(),
                     "gen_ai.request.model": model,
                     "gen_ai.operation.name": "chat",
                 },
@@ -282,6 +294,7 @@ class PortalMetricRecorder:
             self.streaming_time_per_output_token.record(
                 duration,
                 attributes={
+                    **self._metric_dimensions(),
                     "gen_ai.request.model": model,
                     "gen_ai.operation.name": "chat",
                 },
@@ -322,6 +335,7 @@ class PortalMetricRecorder:
         )
         server_address = getattr(invocation_context.agent, "model_api_base", "unknown")
         attributes = {
+            **self._metric_dimensions(),
             "gen_ai_system": "volcengine",
             "gen_ai_response_model": llm_request.model,
             "gen_ai_operation_name": "chat",
@@ -422,6 +436,7 @@ class PortalMetricRecorder:
             operation_backend = tool.custom_metadata.get("backend", "")
 
         attributes = {
+            **self._metric_dimensions(),
             "gen_ai_operation_name": operation_name,
             "gen_ai_operation_type": operation_type,
             "gen_ai_operation_backend": operation_backend,
@@ -464,6 +479,7 @@ class PortalMetricRecorder:
     ) -> None:
         """Record latency and result attributes for a skill invocation."""
         attributes = {
+            **self._metric_dimensions(),
             "skill_name": skill_name,
             "tool_name": tool_name,
             "skill_space_id": (
