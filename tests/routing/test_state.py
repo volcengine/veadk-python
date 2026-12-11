@@ -149,3 +149,23 @@ def test_tool_declarations_are_rendered_as_stable_json():
     )
     payload = json.loads(segment.split("\n", 1)[1].split("\n[user]", 1)[0])
     assert payload[0]["function_declarations"][0]["name"] == "lookup"
+
+
+def test_pydantic_model_class_response_schema_is_rendered_as_json_schema():
+    from pydantic import BaseModel
+
+    class StructuredAnswer(BaseModel):
+        verdict: str
+        score: int
+
+    request = make_request(("user", "grade this"))
+    request.config = types.GenerateContentConfig(response_schema=StructuredAnswer)
+
+    state = QueryStateBuilder(defuse=False).build_for_routing(request)
+    segment = next(
+        part["text"] for part in state if part["text"].startswith("[response_schema]\n")
+    )
+    payload = json.loads(segment.split("\n", 1)[1].split("\n[user]", 1)[0])
+    assert payload["title"] == "StructuredAnswer"
+    assert payload["properties"]["verdict"]["type"] == "string"
+    assert payload["properties"]["score"]["type"] == "integer"
