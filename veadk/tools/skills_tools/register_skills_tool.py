@@ -98,6 +98,7 @@ def register_skills_tool(
         agentkit_tool_service = os.getenv("AGENTKIT_TOOL_SERVICE_CODE", "agentkit")
         region = (
             os.getenv("AGENTKIT_TOOL_REGION")
+            or os.getenv("AGENTKIT_ENVIRONMENT_REGION")
             or (os.getenv("REGION") if cloud_provider != "byteplus" else None)
             or default_region
         )

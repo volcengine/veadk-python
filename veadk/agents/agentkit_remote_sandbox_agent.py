@@ -91,12 +91,17 @@ class AgentkitRemoteSandboxAgent(BaseAgent):
     async def _resolve(self, ctx, logical):
         if self.endpoint:
             return self.tool_type, self.endpoint, binding_key(self.endpoint), None
-        tool_id = self.tool_id or (
-            resolve_agentkit_tool_id(self.tool_id_env)
-            if self.tool_id_env
-            else resolve_agentkit_tool_id()
-        )
         state = dict(ctx.session.state)
+        resolve_kwargs = (
+            {"tool_state": state}
+            if state.get("VOLCENGINE_ACCESS_KEY") and state.get("VOLCENGINE_SECRET_KEY")
+            else {}
+        )
+        tool_id = self.tool_id or (
+            resolve_agentkit_tool_id(self.tool_id_env, **resolve_kwargs)
+            if self.tool_id_env
+            else resolve_agentkit_tool_id(**resolve_kwargs)
+        )
         kind = self.tool_type
         if kind is None:
             # Identity-scoped cache: never share discovery across application users.

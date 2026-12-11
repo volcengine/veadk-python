@@ -797,7 +797,13 @@ class Agent(LlmAgent):
 
         # Determine skills_mode if not set
         if not self.skills_mode:
-            tool_id = os.getenv("AGENTKIT_TOOL_ID")
+            tool_id = (os.getenv("AGENTKIT_TOOL_ID") or "").strip()
+            if not tool_id and (os.getenv("AGENTKIT_ENVIRONMENT_ID") or "").strip():
+                from veadk.tools.builtin_tools._agentkit import (
+                    resolve_agentkit_tool_id,
+                )
+
+                tool_id = resolve_agentkit_tool_id()
             if not tool_id:
                 self.skills_mode = "local"
             else:
@@ -820,6 +826,17 @@ class Agent(LlmAgent):
                     header = {"X-Security-Token": credential.session_token}
                 else:
                     logger.debug("Successfully get AK/SK from environment variables.")
+                    session_token = (
+                        os.getenv("VOLCENGINE_SESSION_TOKEN")
+                        or (
+                            os.getenv("BYTEPLUS_SESSION_TOKEN")
+                            if (os.getenv("CLOUD_PROVIDER") or "").lower() == "byteplus"
+                            else None
+                        )
+                        or ""
+                    ).strip()
+                    if session_token:
+                        header = {"X-Security-Token": session_token}
 
                 provider = (os.getenv("CLOUD_PROVIDER") or "").lower()
                 if provider == "byteplus":
@@ -832,6 +849,7 @@ class Agent(LlmAgent):
                 service = os.getenv("AGENTKIT_TOOL_SERVICE_CODE", "agentkit")
                 region = (
                     os.getenv("AGENTKIT_TOOL_REGION")
+                    or os.getenv("AGENTKIT_ENVIRONMENT_REGION")
                     or (os.getenv("REGION") if provider != "byteplus" else None)
                     or default_region
                 )

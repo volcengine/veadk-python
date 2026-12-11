@@ -14,6 +14,7 @@
 
 import json
 import os
+import threading
 import time
 from typing import Any, Optional
 
@@ -31,6 +32,15 @@ _SESSION_TERMINAL_STATUSES = frozenset({"failed", "terminating", "terminated"})
 _AGENTKIT_REQUEST_CONNECT_TIMEOUT = 10.0
 _AGENTKIT_REQUEST_MIN_READ_TIMEOUT = 60.0
 _AGENTKIT_REQUEST_TIMEOUT_BUFFER = 30.0
+_ENVIRONMENT_TOOL_ID_CACHE_MAX_SIZE = 256
+_ENVIRONMENT_TOOL_ID_CACHE: dict[tuple[str, str, str, str, str], str] = {}
+_ENVIRONMENT_TOOL_ID_CACHE_LOCK = threading.Lock()
+
+
+def clear_agentkit_environment_cache() -> None:
+    """Clear the in-process AgentKit EnvironmentId -> ToolId resolution cache."""
+    with _ENVIRONMENT_TOOL_ID_CACHE_LOCK:
+        _ENVIRONMENT_TOOL_ID_CACHE.clear()
 
 
 def _agentkit_request_timeout(operation_timeout: int) -> tuple[float, float]:
@@ -44,14 +54,138 @@ def _agentkit_request_timeout(operation_timeout: int) -> tuple[float, float]:
     )
 
 
-def resolve_agentkit_tool_id(*preferred_env_names: str) -> str:
-    """Resolve the first configured AgentKit tool id with AGENTKIT_TOOL_ID fallback."""
+def get_agentkit_control_endpoint_config(
+    host_env_name: str = "AGENTKIT_ENVIRONMENT_HOST",
+) -> tuple[str, str, str, str]:
+    """Return service, region, host and scheme for AgentKit TOP control-plane calls."""
+    service = getenv("AGENTKIT_TOOL_SERVICE_CODE", "agentkit")
+
+    cloud_provider = (os.getenv("CLOUD_PROVIDER") or "").lower()
+    if cloud_provider == "byteplus":
+        sld = "byteplusapi"
+        default_region = "ap-southeast-1"
+    else:
+        sld = "volcengineapi"
+        default_region = "cn-beijing"
+
+    region = getenv(
+        "AGENTKIT_ENVIRONMENT_REGION",
+        os.getenv("AGENTKIT_TOOL_REGION")
+        or (os.getenv("REGION") if cloud_provider != "byteplus" else None)
+        or default_region,
+    )
+    default_host = (
+        os.getenv("AGENTKIT_OPENAPI_HOST") or service + "." + region + f".{sld}.com"
+    )
+    host = getenv(host_env_name, default_host)
+    scheme = getenv("AGENTKIT_TOOL_SCHEME", "https", allow_false_values=True).lower()
+    if scheme not in {"http", "https"}:
+        scheme = "https"
+
+    return service, region, host, scheme
+
+
+def resolve_tool_id_from_environment(
+    environment_id: str,
+    tool_state: Optional[dict[str, Any]] = None,
+) -> str:
+    """Resolve the underlying cloud ToolId for an AgentKit EnvironmentId."""
+    normalized_env_id = (environment_id or "").strip()
+    if not normalized_env_id:
+        raise ValueError("environment_id must be a non-empty string")
+
+    service, region, host, scheme = get_agentkit_control_endpoint_config()
+    ak, sk, header = get_agentkit_credentials(tool_state)
+    cache_key = (normalized_env_id, service, region, host, ak)
+
+    with _ENVIRONMENT_TOOL_ID_CACHE_LOCK:
+        cached = _ENVIRONMENT_TOOL_ID_CACHE.get(cache_key)
+        if cached:
+            return cached
+
+    res = ve_request(
+        request_body={"EnvironmentId": normalized_env_id},
+        action="GetEnvironment",
+        ak=ak,
+        sk=sk,
+        service=service,
+        version="2025-10-30",
+        region=region,
+        host=host,
+        header=header,
+        scheme=scheme,
+        timeout=(
+            _AGENTKIT_REQUEST_CONNECT_TIMEOUT,
+            _AGENTKIT_REQUEST_MIN_READ_TIMEOUT,
+        ),
+    )
+
+    if not isinstance(res, dict):
+        raise RuntimeError(
+            f"Unexpected GetEnvironment response for environment {normalized_env_id!r}"
+        )
+
+    metadata = res.get("ResponseMetadata")
+    if isinstance(metadata, dict):
+        error = metadata.get("Error")
+        if isinstance(error, dict) and error:
+            code = error.get("Code", "UnknownError")
+            message = error.get("Message", "")
+            raise RuntimeError(
+                f"Failed to resolve AgentKit environment {normalized_env_id!r} via "
+                f"GetEnvironment: {code}: {message}"
+            )
+
+    result = res.get("Result")
+    if not isinstance(result, dict):
+        raise RuntimeError(
+            f"Unexpected GetEnvironment response for environment {normalized_env_id!r}: "
+            "missing Result"
+        )
+
+    tool_id = str(result.get("ToolId") or "").strip()
+    if not tool_id:
+        config = result.get("Config")
+        env_type = (
+            str(config.get("Type") or "").strip() if isinstance(config, dict) else ""
+        )
+        if env_type.lower() == "selfhosted":
+            raise ValueError(
+                f"AgentKit environment {normalized_env_id!r} is SelfHosted and has no "
+                "cloud ToolId"
+            )
+        status = result.get("Status")
+        raise RuntimeError(
+            f"AgentKit environment {normalized_env_id!r} did not return a ToolId "
+            f"(status={status!r})"
+        )
+
+    with _ENVIRONMENT_TOOL_ID_CACHE_LOCK:
+        if len(_ENVIRONMENT_TOOL_ID_CACHE) >= _ENVIRONMENT_TOOL_ID_CACHE_MAX_SIZE:
+            _ENVIRONMENT_TOOL_ID_CACHE.clear()
+        _ENVIRONMENT_TOOL_ID_CACHE[cache_key] = tool_id
+
+    return tool_id
+
+
+def resolve_agentkit_tool_id(
+    *preferred_env_names: str,
+    tool_state: Optional[dict[str, Any]] = None,
+) -> str:
+    """Resolve an AgentKit tool id from tool env vars or AGENTKIT_ENVIRONMENT_ID."""
     for env_name in [*preferred_env_names, "AGENTKIT_TOOL_ID"]:
-        tool_id = os.getenv(env_name)
+        tool_id = (os.getenv(env_name) or "").strip()
         if tool_id:
             return tool_id
 
-    return getenv("AGENTKIT_TOOL_ID")
+    environment_id = (os.getenv("AGENTKIT_ENVIRONMENT_ID") or "").strip()
+    if environment_id:
+        return resolve_tool_id_from_environment(environment_id, tool_state=tool_state)
+
+    raise ValueError(
+        "Neither `AGENTKIT_TOOL_ID` nor `AGENTKIT_ENVIRONMENT_ID` is set. "
+        "Please set one of them in your environment variables or config.yaml."
+    )
 
 
 def get_agentkit_endpoint_config(
@@ -70,7 +204,8 @@ def get_agentkit_endpoint_config(
 
     region = getenv(
         "AGENTKIT_TOOL_REGION",
-        (os.getenv("REGION") if cloud_provider != "byteplus" else None)
+        os.getenv("AGENTKIT_ENVIRONMENT_REGION")
+        or (os.getenv("REGION") if cloud_provider != "byteplus" else None)
         or default_region,
     )
     host = getenv(host_env_name, service + "." + region + f".{sld}.com")
@@ -103,8 +238,31 @@ def get_agentkit_credentials(
             header = {"X-Security-Token": credential.session_token}
         else:
             logger.debug("Successfully get AK/SK from environment variables.")
+            session_token = (
+                os.getenv("VOLCENGINE_SESSION_TOKEN")
+                or (
+                    os.getenv("BYTEPLUS_SESSION_TOKEN")
+                    if (os.getenv("CLOUD_PROVIDER") or "").lower() == "byteplus"
+                    else None
+                )
+                or ""
+            ).strip()
+            if session_token:
+                header = {"X-Security-Token": session_token}
     else:
         logger.debug("Successfully get AK/SK from tool context.")
+        session_token = str(
+            (tool_state.get("VOLCENGINE_SESSION_TOKEN") if tool_state else None)
+            or (
+                tool_state.get("BYTEPLUS_SESSION_TOKEN")
+                if tool_state
+                and (os.getenv("CLOUD_PROVIDER") or "").lower() == "byteplus"
+                else None
+            )
+            or ""
+        ).strip()
+        if session_token:
+            header = {"X-Security-Token": session_token}
 
     return ak, sk, header
 

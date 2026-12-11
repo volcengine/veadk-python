@@ -215,3 +215,33 @@ def test_run_code_forwards_custom_timeouts_for_bash():
     assert result == "ok"
     assert invoke.call_args.kwargs["timeout"] == 120
     assert invoke.call_args.kwargs["hard_timeout"] == 180
+
+
+def test_run_code_forwards_tool_state_when_resolving_tool_id():
+    ctx = _tool_context()
+    ctx.state = {
+        "VOLCENGINE_ACCESS_KEY": "state-ak",
+        "VOLCENGINE_SECRET_KEY": "state-sk",
+    }
+    with (
+        patch.object(
+            run_code_module, "resolve_agentkit_tool_id", return_value="tool-from-env"
+        ) as resolve_tool_id,
+        patch.object(
+            run_code_module,
+            "get_agentkit_endpoint_config",
+            return_value=("service", "region", "host", "https"),
+        ),
+        patch.object(
+            run_code_module,
+            "invoke_agentkit_run_code",
+            return_value={"Result": {"Result": "ok"}},
+        ) as invoke,
+    ):
+        result = run_code_module.run_code("print('hello')", "python3", ctx)
+
+    assert result == "ok"
+    resolve_tool_id.assert_called_once_with(
+        "AGENTKIT_TOOL_ID_SCRIPT", tool_state=ctx.state
+    )
+    assert invoke.call_args.kwargs["tool_id"] == "tool-from-env"
