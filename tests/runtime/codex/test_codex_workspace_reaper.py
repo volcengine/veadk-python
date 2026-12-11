@@ -21,6 +21,7 @@ so its own start never waits for directory removal.
 
 from __future__ import annotations
 
+import asyncio
 import contextlib
 import itertools
 import logging
@@ -109,6 +110,15 @@ def _messages(records: list[logging.LogRecord], event: str) -> list[str]:
         record.getMessage()
         for record in records
         if record.getMessage().startswith(event)
+    ]
+
+
+def _warnings(records: list[logging.LogRecord], event: str) -> list[str]:
+    """Like ``_messages``, counting only records at warning level or above."""
+    return [
+        record.getMessage()
+        for record in records
+        if record.levelno >= logging.WARNING and record.getMessage().startswith(event)
     ]
 
 
@@ -671,3 +681,98 @@ async def test_turn_only_submits_the_reaper_request(reaper, monkeypatch) -> None
     assert error is None
     assert len(submitted) == 1
     assert isinstance(submitted[0], runtime_module.CodexRuntimeConfig)
+
+
+def test_a_workspace_that_cannot_be_removed_is_reported(reaper, monkeypatch) -> None:
+    """A removal that leaves the directory behind is reported, not passed over.
+
+    The directory stays for a later pass and is not counted as reaped.
+    """
+    runtime_module, root = reaper
+    _workspace(root, "stale-0001", idle_seconds=STALE)
+    monkeypatch.setattr(
+        runtime_module.shutil, "rmtree", lambda path, ignore_errors: None
+    )
+    with _runtime_logs() as records:
+        assert runtime_module._reap_idle_workspaces(root) is False
+
+    failed = _warnings(records, "codex_workspace_reap_failed")
+    assert len(failed) == 1 and "workspace=stale-0001" in failed[0]
+    assert _messages(records, "codex_workspace_reaped") == []
+    leftover = root / f"stale-0001{runtime_module._REAPING_MARKER}0"
+    assert _names(root) == [leftover.name]
+
+    # The leftover is finished by the next pass, whatever its age, and is
+    # then reported under the session's own name.
+    monkeypatch.undo()
+    _age(leftover, 0)
+    with _runtime_logs() as records:
+        assert runtime_module._reap_idle_workspaces(root) is False
+    assert _names(root) == []
+    assert _messages(records, "codex_workspace_reaped") == [
+        "codex_workspace_reaped workspace=stale-0001"
+    ]
+
+
+def test_a_workspace_that_cannot_be_claimed_is_reported(reaper, monkeypatch) -> None:
+    """A stale workspace that cannot even be renamed is reported and kept."""
+    runtime_module, root = reaper
+    _workspace(root, "stale-0002", idle_seconds=STALE)
+
+    def refuse(*_args: Any) -> None:
+        raise PermissionError("simulated refusal")
+
+    monkeypatch.setattr(runtime_module.os, "rename", refuse)
+    with _runtime_logs() as records:
+        assert runtime_module._reap_idle_workspaces(root) is False
+
+    failed = _warnings(records, "codex_workspace_reap_failed")
+    assert len(failed) == 1
+    assert (
+        "workspace=stale-0002" in failed[0]
+        and "error_type=PermissionError" in failed[0]
+    )
+    assert _names(root) == ["stale-0002"]
+
+
+@pytest.mark.asyncio
+async def test_a_pass_that_cannot_be_started_is_reported_and_frees_the_slot(
+    reaper, monkeypatch
+) -> None:
+    """A pass that cannot be handed to a worker thread must not fail the turn."""
+    import concurrent.futures
+
+    runtime_module, _root = reaper
+    # Work was left by the pass before: normally the next pass starts at once.
+    monkeypatch.setattr(runtime_module, "_workspace_reap_truncated", True)
+
+    class _RefusingExecutor(concurrent.futures.ThreadPoolExecutor):
+        def submit(self, *args: Any, **kwargs: Any) -> Any:
+            raise RuntimeError("cannot schedule new futures after shutdown")
+
+    loop = asyncio.get_running_loop()
+    loop.set_default_executor(_RefusingExecutor())
+    with _runtime_logs() as records:
+        assert (
+            runtime_module._maybe_reap_workspaces(runtime_module.CodexRuntimeConfig())
+            is None
+        )
+
+    failed = _warnings(records, "codex_workspace_reap_failed")
+    assert len(failed) == 1 and "error_type=RuntimeError" in failed[0]
+    assert runtime_module._workspace_reap_running is False
+    assert runtime_module._workspace_reap_truncated is False
+    # The failed start counts as a pass: a start that keeps failing is not
+    # retried on every request.
+    assert (
+        runtime_module._maybe_reap_workspaces(runtime_module.CodexRuntimeConfig())
+        is None
+    )
+
+    # Once a worker thread can be used again, a pass starts as before.
+    loop.set_default_executor(concurrent.futures.ThreadPoolExecutor(1))
+    runtime_module._last_workspace_reap_at = runtime_module._WORKSPACE_REAP_NEVER
+    future = runtime_module._maybe_reap_workspaces(runtime_module.CodexRuntimeConfig())
+    assert future is not None
+    await future
+    assert runtime_module._workspace_reap_running is False

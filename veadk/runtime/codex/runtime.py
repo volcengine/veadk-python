@@ -2504,9 +2504,10 @@ def _maybe_reap_workspaces(
 
     Returns:
         asyncio.Future | None: The running pass, or None when no pass started.
-            The pass never raises: a failure is logged as a warning instead.
+            Neither starting nor running a pass raises: a failure is logged as
+            a warning instead.
     """
-    global _last_workspace_reap_at, _workspace_reap_running
+    global _last_workspace_reap_at, _workspace_reap_running, _workspace_reap_truncated
     if runtime_config.workspace_root:
         return None
     # Read, never create: with no root yet there is nothing to reap, and
@@ -2526,7 +2527,17 @@ def _maybe_reap_workspaces(
             return None
         _workspace_reap_running = True
         _last_workspace_reap_at = now
-    return loop.run_in_executor(None, _reap_in_worker, Path(root))
+    try:
+        return loop.run_in_executor(None, _reap_in_worker, Path(root))
+    except Exception as e:  # noqa: BLE001 - housekeeping must never fail a turn
+        with _workspace_reap_lock:
+            # Free the slot for a later pass. The failed start counts as a
+            # pass, so that one that keeps failing is not retried on every
+            # request.
+            _workspace_reap_running = False
+            _workspace_reap_truncated = False
+        logger.warning("codex_workspace_reap_failed error_type=%s", type(e).__name__)
+        return None
 
 
 def _reap_in_worker(base: Path) -> None:
@@ -2547,7 +2558,8 @@ def _reap_idle_workspaces(base: Path) -> bool:
     """Delete session workspaces untouched for the idle TTL.
 
     Best-effort: a workspace that cannot be inspected, claimed or removed is
-    left where it is and tried again by a later pass. One pass deletes at most
+    left where it is, reported in a warning when it is still to be removed,
+    and tried again by a later pass. One pass deletes at most
     :data:`_WORKSPACE_REAP_MAX_PER_PASS` workspaces and takes at most about
     :data:`_WORKSPACE_REAP_TIME_BUDGET_SECONDS`. A directory left over from an
     earlier pass (see :data:`_REAPING_MARKER`) is finished first, whatever its
@@ -2586,7 +2598,13 @@ def _reap_idle_workspaces(base: Path) -> bool:
         shutil.rmtree(target, ignore_errors=True)
         if target.exists():
             # Not counted: it is retried by a later pass, and a directory
-            # that can never be removed must not keep passes coming.
+            # that can never be removed must not keep passes coming. It is
+            # said here, or a disk that keeps filling would have no trace.
+            logger.warning(
+                "codex_workspace_reap_failed workspace=%s detail=not removed "
+                "completely; a later pass tries again",
+                entry.name.split(_REAPING_MARKER)[0],
+            )
             continue
         reaped += 1
         logger.info(
@@ -2606,7 +2624,9 @@ def _claim_for_removal(entry: Path, cutoff: float) -> Path | None:
     Returns:
         Path | None: The directory to delete, or None when ``entry`` must be
             kept: it is not a directory the runtime created, it was modified
-            recently, a turn is using it, or it changed while examined.
+            recently, a turn is using it, or it changed while examined. None
+            also when ``entry`` could not be renamed, which is reported in a
+            warning as long as it is still there.
     """
     try:
         # A symlink is never followed, and neither is anything but a directory.
@@ -2624,7 +2644,15 @@ def _claim_for_removal(entry: Path, cutoff: float) -> Path | None:
                 f"{entry.name}{_REAPING_MARKER}{next(_reaping_seq)}"
             )
             os.rename(entry, target)
-        except OSError:
+        except OSError as e:
+            if entry.exists():
+                # Still there and still to be removed: a later pass tries
+                # again, and this says why it has to.
+                logger.warning(
+                    "codex_workspace_reap_failed workspace=%s error_type=%s",
+                    entry.name,
+                    type(e).__name__,
+                )
             return None
     return target
 

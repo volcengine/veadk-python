@@ -230,7 +230,7 @@ script rounds to run, and this budget is the only hard stop.
 
 #### Workspace lifetime
 
-By default a workspace is keyed by `app_name` / `user_id` / `session_id` / agent name: every invocation of one session **shares the same directory**, and it is not deleted at the end of a turn, so files written by one turn are still there for the next. The whole tree is removed when the process exits. While the process runs, session workspaces left **idle for more than 6 hours** are reaped, which bounds disk growth in a long-lived server. A turn hands the reaping to a background thread as it starts and does not wait for it; a workspace that a running turn is using is never removed, and idle time counts from the end of the session's last turn.
+By default a workspace is keyed by `app_name` / `user_id` / `session_id` / agent name: every invocation of one session **shares the same directory**, and it is not deleted at the end of a turn, so files written by one turn are still there for the next. The whole tree is removed when the process exits. While the process runs, session workspaces left **idle for more than 6 hours** are reaped, which bounds disk growth in a long-lived server. A turn hands the reaping to a background thread as it starts and does not wait for it; a workspace that a running turn is using is never removed, and idle time counts from the end of the session's last turn. A workspace that cannot be removed stays where it is, is tried again by a later pass, and is reported with a `codex_workspace_reap_failed` warning.
 
 A tool never has to derive that path: `current_workspace()` returns the workspace of the turn that is calling it, with nothing configured — see [The workspace is the data plane](#the-workspace-is-the-data-plane) below.
 

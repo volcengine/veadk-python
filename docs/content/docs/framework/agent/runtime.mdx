@@ -215,7 +215,7 @@ await Runner(agent=agent).run(
 
 #### Workspace 生命周期
 
-默认情况下，workspace 由 `app_name` / `user_id` / `session_id` / agent 名四元组定位：同一 Session 的多次调用**共享同一目录**，回合结束后不会删除，因此上一轮写下的文件下一轮仍然可见。进程退出时整棵目录树被清理。进程存活期间，**空闲超过 6 小时**的 Session workspace 会被回收，以限制长期运行的服务进程的磁盘增长。回收在回合开始时交给后台线程执行，回合不等待它；正在被回合使用的目录不会被删除，空闲时间从该 Session 最后一个回合结束时算起。
+默认情况下，workspace 由 `app_name` / `user_id` / `session_id` / agent 名四元组定位：同一 Session 的多次调用**共享同一目录**，回合结束后不会删除，因此上一轮写下的文件下一轮仍然可见。进程退出时整棵目录树被清理。进程存活期间，**空闲超过 6 小时**的 Session workspace 会被回收，以限制长期运行的服务进程的磁盘增长。回收在回合开始时交给后台线程执行，回合不等待它；正在被回合使用的目录不会被删除，空闲时间从该 Session 最后一个回合结束时算起。无法删除的目录会原样保留，由之后的回收重试，并记录 `codex_workspace_reap_failed` warning。
 
 工具不需要自己推导这个路径：不做任何配置，`current_workspace()` 就会返回当前调用它的这一轮的 workspace，见下方 [Workspace 是数据面](#workspace-是数据面)。
 
