@@ -35,6 +35,8 @@ Backends:
 * :class:`LocalDirThreadStore` - files under a directory; for development.
 * :class:`DatabaseThreadStore` - a table in the same database as the
   short-term memory's ``DatabaseSessionService`` (sqlite / mysql / postgresql).
+  Nothing removes its records by itself; :mod:`.thread_cleanup` deletes the
+  ones no session has written for a long time, once it is switched on.
 
 :func:`select_thread_store` picks one from a ``ShortTermMemory`` or session
 service. Rollout contents are never logged.
@@ -60,6 +62,7 @@ import weakref
 from functools import cached_property
 from abc import ABC, abstractmethod
 from collections import OrderedDict
+from collections.abc import AsyncIterator, Sequence
 from dataclasses import dataclass
 from pathlib import Path
 from typing import TYPE_CHECKING, Any
@@ -84,6 +87,9 @@ SCHEMA_VERSION = 1
 _KEY_LENGTH = 128
 # gzip level: rollouts are highly repetitive JSON; 6 is the zlib sweet spot.
 _GZIP_LEVEL = 6
+# Rows read at a time while walking the table on SQLite; see
+# `DatabaseThreadStore._walk`.
+_SQLITE_STEP = 50
 
 #: Default cap on one rollout's raw (uncompressed) size, in bytes. Override
 #: with the ``VEADK_CODEX_MAX_ROLLOUT_BYTES`` environment variable; see
@@ -730,6 +736,13 @@ class DatabaseThreadStore(CodexThreadStore):
     The table is created on first use if missing. The compare-and-set is a
     single ``UPDATE ... WHERE version = :expected`` (or an ``INSERT`` guarded
     by the primary key), so it is safe across instances.
+
+    :meth:`count_idle`, :meth:`list_idle` and :meth:`delete_idle` select and
+    remove records by their last write time, ``updated_at``. They read before
+    they delete, and locate rows by primary key, because the table has no
+    index on ``updated_at``: deleting by a time range alone would scan and
+    lock rows that are not expired. On SQLite the reads go in short steps,
+    so that none of them keeps the database from its writers for long.
     """
 
     def __init__(
@@ -941,6 +954,158 @@ class DatabaseThreadStore(CodexThreadStore):
         await self._ensure_table()
         async with self._engine.begin() as conn:
             await conn.execute(delete(self._table).where(self._where(key)))
+
+    def _key_columns(self) -> tuple[Any, Any, Any, Any]:
+        table = self._table.c
+        return table.app_name, table.user_id, table.session_id, table.agent_name
+
+    async def count_idle(self, before: _dt.datetime) -> int:
+        """Number of records whose last write was before ``before``.
+
+        Reading them scans the table: ``updated_at`` has no index.
+
+        Args:
+            before (datetime): A timezone-aware moment. Records written at or
+                after it are in use and are not counted.
+
+        Returns:
+            int: The number of such records.
+        """
+        from sqlalchemy import func, select
+
+        await self._ensure_table()
+        if self._engine.dialect.name == "sqlite":
+            count = 0
+            async for expired, _ in self._walk(before):
+                count += expired
+            return count
+        async with self._engine.connect() as conn:
+            count = await conn.execute(
+                select(func.count())
+                .select_from(self._table)
+                .where(self._table.c.updated_at < _in_utc(before))
+            )
+        return int(count.scalar_one())
+
+    async def list_idle(
+        self,
+        before: _dt.datetime,
+        *,
+        after: ThreadKey | None = None,
+        limit: int,
+    ) -> list[ThreadKey]:
+        """Keys of at most ``limit`` records last written before ``before``.
+
+        The keys come in primary-key order. Asking again with ``after`` set to
+        the last key of the previous page reads on from there, whatever was
+        deleted or written in between.
+
+        Args:
+            before (datetime): See :meth:`count_idle`.
+            after (ThreadKey | None): Return only keys that follow this one.
+            limit (int): The most keys to return.
+
+        Returns:
+            list[ThreadKey]: The keys. Fewer than ``limit`` means no further
+                record is expired.
+        """
+        from sqlalchemy import select, tuple_
+
+        await self._ensure_table()
+        columns = self._key_columns()
+        if self._engine.dialect.name == "sqlite":
+            keys: list[ThreadKey] = []
+            async for expired, key in self._walk(before, after):
+                if len(keys) == limit:
+                    break
+                if expired:
+                    keys.append(key)
+            return keys
+        statement = select(*columns).where(self._table.c.updated_at < _in_utc(before))
+        if after is not None:
+            statement = statement.where(tuple_(*columns) > tuple_(*_key_values(after)))
+        statement = statement.order_by(*columns).limit(limit)
+        async with self._engine.connect() as conn:
+            rows = (await conn.execute(statement)).all()
+        return [ThreadKey(*row) for row in rows]
+
+    async def _walk(
+        self, before: _dt.datetime, after: ThreadKey | None = None
+    ) -> AsyncIterator[tuple[bool, ThreadKey]]:
+        """Yield ``(expired, key)`` for each record from ``after`` on (SQLite).
+
+        SQLite reads a column that follows a large blob at the cost of the
+        blob, so selecting by ``updated_at`` reads most of the table. As one
+        statement that is one long read, and the engine of a
+        ``DatabaseSessionService`` takes the database's write lock whenever a
+        transaction begins, which would keep writers out until it is over. The
+        table is therefore read in short steps, each a read-only transaction,
+        and left to its writers in between.
+        """
+        from sqlalchemy import select, tuple_
+
+        columns = self._key_columns()
+        expired = (self._table.c.updated_at < _in_utc(before)).label("expired")
+        while True:
+            statement = select(expired, *columns).order_by(*columns).limit(_SQLITE_STEP)
+            if after is not None:
+                statement = statement.where(
+                    tuple_(*columns) > tuple_(*_key_values(after))
+                )
+            async with self._engine.connect() as conn:
+                # Read-only from its first statement on, so that no write lock is taken.
+                await conn.execution_options(read_only=True)
+                rows = (await conn.execute(statement)).all()
+            for row in rows:
+                yield bool(row[0]), ThreadKey(*row[1:])
+            if len(rows) < _SQLITE_STEP:
+                return
+            after = ThreadKey(*rows[-1][1:])
+            await asyncio.sleep(0)
+
+    async def delete_idle(self, keys: Sequence[ThreadKey], before: _dt.datetime) -> int:
+        """Delete the records of ``keys`` that were last written before ``before``.
+
+        The write time is checked again here, so a record written after it was
+        listed survives. The statement is its own transaction and locks only
+        the rows it names.
+
+        Args:
+            keys (Sequence[ThreadKey]): The records to delete, as
+                :meth:`list_idle` returned them.
+            before (datetime): See :meth:`count_idle`.
+
+        Returns:
+            int: How many records were deleted. A key that is missing (another
+                process deleted it first) or no longer idle is not counted.
+        """
+        from sqlalchemy import delete, tuple_
+
+        if not keys:
+            return 0
+        await self._ensure_table()
+        columns = self._key_columns()
+        statement = delete(self._table).where(
+            self._table.c.updated_at < _in_utc(before),
+            tuple_(*columns).in_([tuple_(*_key_values(key)) for key in keys]),
+        )
+        async with self._engine.begin() as conn:
+            result = await conn.execute(statement)
+        return int(result.rowcount or 0)
+
+
+def _key_values(key: ThreadKey) -> tuple[str, str, str, str]:
+    return key.app_name, key.user_id, key.session_id, key.agent_name
+
+
+def _in_utc(moment: _dt.datetime) -> _dt.datetime:
+    """``moment`` in UTC.
+
+    PostgreSQL compares time-zone-aware values. SQLite and MySQL store and
+    compare the wall-clock fields alone, so there a moment given in another
+    time zone would be off by its offset.
+    """
+    return moment.astimezone(_dt.timezone.utc) if moment.tzinfo is not None else moment
 
 
 # ---------------------------------------------------------------------------

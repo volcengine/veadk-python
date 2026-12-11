@@ -27,12 +27,18 @@ after a turn and imports it before the next one, possibly on another host.
 This module is plain file I/O. It does not depend on the Codex SDK, so it stays
 importable without the optional ``openai-codex`` extra.
 
+Before a rollout is stored, :func:`drop_ui_event_records` takes out the
+records Codex writes for its user interface. They repeat each item the thread
+persisted and are not read when the thread is resumed, so a stored rollout
+keeps the whole model context without them.
+
 Rollout contents are user conversation data: nothing here logs them, and
 :class:`Rollout` keeps ``data`` out of its ``repr``.
 """
 
 from __future__ import annotations
 
+import json
 import os
 import re
 import tempfile
@@ -206,3 +212,40 @@ def import_rollout(codex_home: str, rollout: Rollout) -> str:
         len(rollout.data),
     )
     return str(target)
+
+
+def drop_ui_event_records(data: bytes) -> bytes:
+    """Return the rollout ``data`` without its UI event records.
+
+    A UI event record is a line whose own ``type`` is ``event_msg`` and whose
+    payload's ``type`` is ``item_completed``. Codex writes one after almost
+    every item it persists; it tells a front end what happened and repeats the
+    item. Nothing reads it when the thread is resumed, so leaving it out keeps
+    the stored rollout smaller while the model's context stays the same.
+
+    Every other byte of ``data`` is kept as it is, line endings included. A
+    line that cannot be read as such a record is kept: this never drops
+    something it is not sure about.
+
+    Args:
+        data (bytes): The raw contents of a rollout file.
+
+    Returns:
+        bytes: The rollout without its UI event records.
+    """
+    return b"\n".join(
+        line for line in data.split(b"\n") if not line or not _is_ui_event_record(line)
+    )
+
+
+def _is_ui_event_record(line: bytes) -> bool:
+    if b"event_msg" not in line or b"item_completed" not in line:
+        return False  # both names must appear; most lines hold neither
+    try:
+        record = json.loads(line)
+    except ValueError:
+        return False  # not JSON this runtime can read: keep it
+    if not isinstance(record, dict) or record.get("type") != "event_msg":
+        return False
+    payload = record.get("payload")
+    return isinstance(payload, dict) and payload.get("type") == "item_completed"
