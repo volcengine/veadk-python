@@ -461,15 +461,20 @@ async def test_store_reads_idle_records_while_a_write_is_open(tmp_path) -> None:
         db_url=f"sqlite+aiosqlite:///{tmp_path / 'sessions.db'}"
     )
     store = DatabaseThreadStore(service.db_engine)
+
+    async def read_while_the_write_is_open() -> None:
+        async with store.engine.begin() as pending_write:
+            await pending_write.execute(
+                insert(store._table).values(_rows([_key("pending")], _ago(40))[0])
+            )
+            assert await store.count_idle(_ago(30)) == 1
+            assert await store.list_idle(_ago(30), limit=10) == [_key("old")]
+
     try:
         await _seed(store, [_key("old")], _ago(40))
-        async with asyncio.timeout(10):
-            async with store.engine.begin() as pending_write:
-                await pending_write.execute(
-                    insert(store._table).values(_rows([_key("pending")], _ago(40))[0])
-                )
-                assert await store.count_idle(_ago(30)) == 1
-                assert await store.list_idle(_ago(30), limit=10) == [_key("old")]
+        # ``asyncio.wait_for`` rather than ``asyncio.timeout``: Python 3.10,
+        # which the tests also run on, has no ``asyncio.timeout``.
+        await asyncio.wait_for(read_while_the_write_is_open(), 10)
         assert await store.count_idle(_ago(30)) == 2  # the save has gone through
     finally:
         await store.engine.dispose()
