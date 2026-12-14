@@ -163,13 +163,17 @@ class ModelTiming:
         self._ended = False
         self.start_time = time.time_ns()
         self._log_start_monotonic = time.monotonic()
+        # Streams may be consumed in a different span from the SDK request.
+        parent = trace.get_current_span()
+        self._owner = parent if getattr(parent, "name", None) == "call_llm" else None
+        self._timings: dict[str, float] = {}
         self.span = trace.get_tracer(__name__).start_span(
             "model_request",
             kind=SpanKind.CLIENT,
             start_time=self.start_time,
             attributes={
                 "gen_ai.request.model": self.model,
-                "gen_ai.span.kind": "llm",
+                **({"gen_ai.span.kind": "llm"} if self._owner is None else {}),
                 "gen_ai.request.stream": streaming,
             },
         )
@@ -193,13 +197,17 @@ class ModelTiming:
             f"[llm-dispatch] first output model={self.model} "
             f"ttft_ms={round(duration * 1000.0, 3)} output_type={output_type}",
         )
-        if self.span.is_recording():
-            self.span.set_attribute(
-                portal_metrics.Meters.LLM_STREAMING_TIME_TO_FIRST_TOKEN, duration
-            )
+        self._record_timing(
+            portal_metrics.Meters.LLM_STREAMING_TIME_TO_FIRST_TOKEN, duration
+        )
         portal_metrics.portal_metric_recorder.record_model_ttft(
             duration, model=self.model
         )
+
+    def _record_timing(self, key: str, duration: float) -> None:
+        self._timings[key] = duration
+        if self.span.is_recording():
+            self.span.set_attribute(key, duration)
 
     def _observe_tpot(self, output_type: str) -> None:
         try:
@@ -277,10 +285,9 @@ class ModelTiming:
             )
             if duration < 0 or not math.isfinite(duration):
                 return
-            if self.span.is_recording():
-                self.span.set_attribute(
-                    portal_metrics.Meters.LLM_STREAMING_TIME_PER_OUTPUT_TOKEN, duration
-                )
+            self._record_timing(
+                portal_metrics.Meters.LLM_STREAMING_TIME_PER_OUTPUT_TOKEN, duration
+            )
             portal_metrics.portal_metric_recorder.record_model_tpot(
                 duration, model=self.model
             )
@@ -300,6 +307,13 @@ class ModelTiming:
             _record_error(self.span, exc_value, "llm_error")
         if exc_type is None and exc_value is None:
             self._record_tpot()
+            # Keep failed attempts on their own span, including during fallback.
+            if self._timings and self._owner is not None:
+                try:
+                    if self._owner.is_recording():
+                        self._owner.set_attributes(self._timings)
+                except Exception:
+                    logger.warning("Failed to copy SDK timing to the model span")
         error_type = type(exc_value).__name__ if exc_value is not None else "none"
         elapsed_ms = round((time.monotonic() - self._log_start_monotonic) * 1000.0, 3)
         safe_info(

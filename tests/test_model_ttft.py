@@ -77,9 +77,9 @@ def test_ttft_seconds_are_recorded_once_without_usage(
             call.observe(None)
             call.observe(kind)
             call.observe("text")
-        assert TTFT not in owner.attributes
+        assert owner.attributes[TTFT] == 0.25
     attempt = exporter.get_finished_spans()[0]
-    assert attempt.attributes["gen_ai.span.kind"] == "llm"
+    assert "gen_ai.span.kind" not in attempt.attributes
     assert attempt.attributes["gen_ai.request.stream"] is True
     assert type(attempt.attributes[TTFT]) is float
     assert attempt.attributes[TTFT] == 0.25

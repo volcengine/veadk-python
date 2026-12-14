@@ -31,6 +31,7 @@ ATTRIBUTES = {
 
 CONTENT_ATTRIBUTES = {
     "llm": {
+        "gen_ai.system_instructions",
         "gen_ai.prompt",
         "gen_ai.completion",
         "gen_ai.messages",

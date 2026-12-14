@@ -195,7 +195,7 @@ VeADK 使用 OpenTelemetry Span 原生起止时间表达执行边界。VeADK Age
 
 | 属性 | 类型 / 含义 |
 | --- | --- |
-| `gen_ai.span.kind` | SDK 请求 Span 上为 `llm`。 |
+| `gen_ai.span.kind` | `call_llm` 标记为 `llm`，下属 `model_request` 仅保留原生 Client 类型。独立 SDK 请求仍标记为 `llm`。 |
 | `gen_ai.request.model` | 实际请求的模型。 |
 | `gen_ai.request.stream` | 布尔值，表示实际 SDK 流式模式，不依赖 HTTP SSE 或 Runner 配置。 |
 | `gen_ai.chat_completions.streaming_time_to_first_token` | 从 SDK 请求开始到首个生成增量到达的浮点秒数。 |
@@ -210,7 +210,7 @@ VeADK 使用 OpenTelemetry Span 原生起止时间表达执行边界。VeADK Age
 
 ## 流式 TPOT
 
-成功的 SDK 流式请求在 `model_request` 上增加 `gen_ai.chat_completions.streaming_time_per_output_token` 浮点秒值，并向同名 Histogram（单位 `s`）记录一次。指标维度沿用 `gen_ai.request.model`、`gen_ai.operation.name=chat`；不复制到父 Span，也不依赖 Trace 采样。
+成功的 SDK 流式请求在 `model_request` 上增加 `gen_ai.chat_completions.streaming_time_per_output_token` 浮点秒值。请求正常结束时，已观测到的 TTFT 和 TPOT 同步写入所属 `call_llm`。失败或中断的请求仅在自身 Span 上保留计时。每个请求的有效样本只写入同名 Histogram（单位 `s`）一次，维度为 `gen_ai.request.model` 和 `gen_ai.operation.name=chat`，不依赖 Trace 采样。
 
 `TPOT = 首个到最后一个有效输出增量的接收间隔 / (输出 Token 总数 - 1)`。
 

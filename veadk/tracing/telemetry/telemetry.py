@@ -19,6 +19,7 @@ from google.adk.events import Event
 from google.adk.models.llm_request import LlmRequest
 from google.adk.models.llm_response import LlmResponse
 from google.adk.tools import BaseTool
+from google.genai import types
 from opentelemetry import trace
 from opentelemetry.context import get_value
 from opentelemetry.sdk.trace import Span, _Span
@@ -30,6 +31,7 @@ from veadk.tracing.telemetry.attributes.extractors.types import (
     ToolAttributesParams,
 )
 from veadk.tracing.telemetry.content_tracing import should_trace_content
+from veadk.tracing.telemetry.message_parts import content_part, event_fields
 from veadk.tracing.telemetry import portal_metrics
 from veadk.utils.logger import get_logger, safe_warning
 from veadk.utils.misc import safe_json_serialize
@@ -37,6 +39,7 @@ from veadk.utils.misc import safe_json_serialize
 logger = get_logger(__name__)
 
 _LLM_REQUEST_EVENTS_RECORDED_ATTR = "_veadk_llm_request_events_recorded"
+_LLM_USAGE_RECORDED_ATTR = "_veadk_llm_usage_recorded"
 
 
 def _upload_call_llm_metrics(
@@ -82,138 +85,114 @@ def _upload_tool_call_metrics(
     )
 
 
+def _agent_parts(content: types.Content) -> list[dict]:
+    """Preserve tool calls alongside media without dumping inline file data."""
+    parts = []
+    for part in content.parts or []:
+        if value := content_part(part):
+            parts.append(value)
+        elif part.function_call:
+            call = part.function_call
+            parts.append(
+                {
+                    "type": "tool_call",
+                    "id": call.id,
+                    "name": call.name,
+                    "arguments": call.args,
+                }
+            )
+        elif part.function_response:
+            response = part.function_response
+            parts.append(
+                {
+                    "type": "tool_call_response",
+                    "id": response.id,
+                    "name": response.name,
+                    "response": response.response,
+                }
+            )
+    return parts
+
+
 def _set_agent_input_attribute(
     span: Span, invocation_context: InvocationContext
 ) -> None:
-    """Set agent input attributes and events on the given span.
-
-    This function captures the original user input and adds it as span attributes
-    and events in OpenTelemetry format. It handles both text and image content
-    while avoiding duplicate entries for the same input.
-
-    Args:
-        span: The OpenTelemetry span to annotate with input data
-        invocation_context: Context containing user input and session information
-
-    Note:
-        - Only sets input once per span to avoid duplication
-        - Supports multimodal content (text and images)
-        - Follows gen_ai attribute conventions
-    """
-    if not should_trace_content():
+    """Record user input once, retaining the original shape for plain text."""
+    if not should_trace_content() or any(
+        event.name == "gen_ai.user.message" for event in span.events
+    ):
+        return
+    content = invocation_context.user_content
+    if not content or not content.parts:
         return
 
-    event_names = [event.name for event in span.events]
-    if "gen_ai.user.message" in event_names:
-        return
-
-    # input = {
-    #     "agent_name": invocation_context.agent.name,
-    #     "app_name": invocation_context.session.app_name,
-    #     "user_id": invocation_context.user_id,
-    #     "session_id": invocation_context.session.id,
-    #     "input": invocation_context.user_content.model_dump(exclude_none=True)
-    #     if invocation_context.user_content
-    #     else None,
-    # }
-
-    user_content = invocation_context.user_content
-    if user_content and user_content.parts:
-        span.add_event(
-            "gen_ai.user.message",
-            {
-                "agent_name": invocation_context.agent.name,
-                "app_name": invocation_context.session.app_name,
-                "user_id": invocation_context.user_id,
-                "session_id": invocation_context.session.id,
-            },
-        )
-
-        # set gen_ai.input attribute required by APMPlus
-        span.set_attribute(
-            "gen_ai.input",
-            safe_json_serialize(user_content.model_dump(exclude_none=True)),
-        )
-        for idx, part in enumerate(user_content.parts):
-            if part.text:
-                span.add_event(
-                    "gen_ai.user.message",
-                    {
-                        f"parts.{idx}.type": "text",
-                        f"parts.{idx}.content": part.text,
-                    },
-                )
-            if part.inline_data:
-                span.add_event(
-                    "gen_ai.user.message",
-                    {
-                        f"parts.{idx}.type": "image_url",
-                        f"parts.{idx}.image_url.name": (
-                            part.inline_data.display_name.split("/")[-1]
-                            if part.inline_data.display_name
-                            else "<unknown_image_name>"
-                        ),
-                        f"parts.{idx}.image_url.url": (
-                            part.inline_data.display_name
-                            if part.inline_data.display_name
-                            else "<unknown_image_url>"
-                        ),
-                    },
-                )
+    parts = _agent_parts(content)
+    payload = (
+        {"role": content.role, "parts": parts}
+        if any(part["type"] in {"uri", "blob", "reasoning"} for part in parts)
+        else content.model_dump(exclude_none=True)
+    )
+    span.set_attribute("gen_ai.input", safe_json_serialize(payload))
+    span.add_event(
+        "gen_ai.user.message",
+        {
+            "agent_name": invocation_context.agent.name,
+            "app_name": invocation_context.session.app_name,
+            "user_id": invocation_context.user_id,
+            "session_id": invocation_context.session.id,
+        },
+    )
+    for index, part in enumerate(parts):
+        if part["type"] in {"text", "reasoning", "uri", "blob"}:
+            span.add_event(
+                "gen_ai.user.message",
+                {f"parts.{index}.{key}": value for key, value in part.items()},
+            )
 
 
 def _set_agent_output_attribute(span: Span, llm_response: LlmResponse) -> None:
-    """Set agent output attributes and events on the given span.
-
-    Captures the LLM response content and adds it as span attributes and events
-    in OpenTelemetry format for tracing and observability purposes.
-
-    Args:
-        span: The OpenTelemetry span to annotate with output data
-        llm_response: The language model response containing generated content
-
-    Note:
-        - Follows gen_ai attribute conventions
-        - Handles multipart responses with proper indexing
-    """
+    """Keep typed content in both the agent output and its choice events."""
     if not should_trace_content():
         return
-
     content = llm_response.content
-    if content and content.parts:
-        output_parts = []
-        for part in content.parts:
-            if not part.text:
-                output_parts = []
-                break
-            output_parts.append(
-                {
-                    "type": "reasoning" if getattr(part, "thought", False) else "text",
-                    "content": part.text,
-                }
+    if not content or not content.parts:
+        return
+    parts = _agent_parts(content)
+    output = (
+        {"messages": [{"role": content.role, "parts": parts}]}
+        if any(part["type"] in {"uri", "blob"} for part in parts)
+        or all(part.text for part in content.parts)
+        else content.model_dump(exclude_none=True)
+    )
+    span.set_attribute("gen_ai.output", safe_json_serialize(output))
+    for index, part in enumerate(parts):
+        if part["type"] in {"text", "reasoning", "uri", "blob"}:
+            span.add_event(
+                "gen_ai.choice", event_fields(f"message.parts.{index}", part)
             )
 
-        output = (
-            {"messages": [{"role": content.role, "parts": output_parts}]}
-            if output_parts
-            else content.model_dump(exclude_none=True)
-        )
 
-        # set gen_ai.output attribute required by APMPlus
-        span.set_attribute(
-            "gen_ai.output",
-            safe_json_serialize(output),
-        )
-
-        for idx, part in enumerate(content.parts):
-            if part.text:
-                span.add_event(
-                    "gen_ai.choice",
-                    {
-                        f"message.parts.{idx}.type": "text",
-                        f"message.parts.{idx}.text": part.text,
-                    },
-                )
+def _accumulate_invocation_usage(
+    invocation: Span, model: Span, response: LlmResponse
+) -> None:
+    """Count each reported token category once per completed model call."""
+    usage = response.usage_metadata
+    if usage is None or getattr(response, "partial", False):
+        return
+    recorded = getattr(model, _LLM_USAGE_RECORDED_ATTR, set())
+    attributes = invocation.attributes or {}
+    for key, count in (
+        ("gen_ai.usage.input_tokens", getattr(usage, "prompt_token_count", None)),
+        ("gen_ai.usage.output_tokens", getattr(usage, "candidates_token_count", None)),
+        ("gen_ai.usage.total_tokens", getattr(usage, "total_token_count", None)),
+    ):
+        if count is not None and key not in recorded:
+            previous = attributes.get(key, 0)
+            invocation.set_attribute(
+                key, (previous if isinstance(previous, int) else 0) + count
+            )
+            recorded.add(key)
+    setattr(model, _LLM_USAGE_RECORDED_ATTR, recorded)
 
 
 def set_common_attributes_on_model_span(
@@ -254,26 +233,7 @@ def set_common_attributes_on_model_span(
                 value = attr_extractor(**kwargs)
                 invocation_span.set_attribute(attr_name, value)
 
-            # Calculate the token usage for the whole invocation span
-            current_step_token_usage = (
-                llm_response.usage_metadata.total_token_count
-                if llm_response.usage_metadata
-                and llm_response.usage_metadata.total_token_count
-                else 0
-            )
-            prev_total_token_usage = (
-                invocation_span.attributes["gen_ai.usage.total_tokens"]
-                if invocation_span.attributes
-                else 0
-            )
-            accumulated_total_token_usage = (
-                current_step_token_usage + int(prev_total_token_usage)  # type: ignore
-            )  # we can ignore this warning, cause we manually set the attribute to int before
-            invocation_span.set_attribute(
-                # record input/output token usage?
-                "gen_ai.usage.total_tokens",
-                accumulated_total_token_usage,
-            )
+            _accumulate_invocation_usage(invocation_span, current_span, llm_response)
 
         if agent_run_span and (
             agent_run_span.name.startswith("agent_run")
@@ -483,6 +443,13 @@ def _record_llm_span(
     for attr_name, attr_extractor in llm_attributes_mapping.items():
         if attr_name == "gen_ai.messages" and getattr(
             span, _LLM_REQUEST_EVENTS_RECORDED_ATTR, False
+        ):
+            continue
+        # A later chunk may omit the model version reported by an earlier one.
+        if (
+            attr_name == "gen_ai.response.model"
+            and not getattr(llm_response, "model_version", None)
+            and attr_name in (getattr(span, "attributes", None) or {})
         ):
             continue
 
