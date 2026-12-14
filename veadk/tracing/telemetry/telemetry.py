@@ -31,7 +31,7 @@ from veadk.tracing.telemetry.attributes.extractors.types import (
 )
 from veadk.tracing.telemetry.content_tracing import should_trace_content
 from veadk.tracing.telemetry import portal_metrics
-from veadk.utils.logger import get_logger
+from veadk.utils.logger import get_logger, safe_warning
 from veadk.utils.misc import safe_json_serialize
 
 logger = get_logger(__name__)
@@ -341,21 +341,28 @@ def trace_tool_call(
         args: Dictionary of arguments passed to the tool function
         function_response_event: Event containing the tool's execution response
     """
-    from veadk.skills.telemetry import record_adk_load
+    # ADK calls this hook in a finally block. Keep the tool result or exception
+    # intact even if one of the telemetry signals fails.
+    try:
+        from veadk.skills.telemetry import record_adk_load
 
-    record_adk_load(tool, function_response_event)
-    span = trace.get_current_span()
+        record_adk_load(tool, function_response_event)
+        span = trace.get_current_span()
+        set_common_attributes_on_tool_span(current_span=span)  # type: ignore
 
-    set_common_attributes_on_tool_span(current_span=span)  # type: ignore
+        tool_attributes_mapping = get_attributes("tool")
+        params = ToolAttributesParams(tool, args, function_response_event)
 
-    tool_attributes_mapping = get_attributes("tool")
-    params = ToolAttributesParams(tool, args, function_response_event)
+        for attr_name, attr_extractor in tool_attributes_mapping.items():
+            response: ExtractorResponse = attr_extractor(params)
+            ExtractorResponse.update_span(span, attr_name, response)
+    except Exception as exc:
+        safe_warning(logger, "Failed to record tool span (%s)", type(exc).__name__)
 
-    for attr_name, attr_extractor in tool_attributes_mapping.items():
-        response: ExtractorResponse = attr_extractor(params)
-        ExtractorResponse.update_span(span, attr_name, response)
-
-    _upload_tool_call_metrics(tool, args, function_response_event)
+    try:
+        _upload_tool_call_metrics(tool, args, function_response_event)
+    except Exception as exc:
+        safe_warning(logger, "Failed to record tool metrics (%s)", type(exc).__name__)
 
 
 def trace_call_llm(

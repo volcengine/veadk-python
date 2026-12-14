@@ -418,8 +418,12 @@ class PortalMetricRecorder:
         operation_type = "tool"
         operation_name = tool.name
         operation_backend = ""
-        if hasattr(tool, "custom_metadata") and tool.custom_metadata:
-            operation_backend = tool.custom_metadata.get("backend", "")
+        backend = (getattr(tool, "custom_metadata", None) or {}).get("backend")
+        if isinstance(backend, str):
+            operation_backend = backend
+        elif backend is not None:
+            # Backend instances can be unhashable and their repr can expose configuration.
+            operation_backend = type(backend).__name__
 
         attributes = {
             "gen_ai_operation_name": operation_name,

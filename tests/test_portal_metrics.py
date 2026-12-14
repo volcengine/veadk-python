@@ -25,7 +25,9 @@ from opentelemetry import metrics as metrics_api
 from opentelemetry.metrics import _internal as metrics_internal
 from opentelemetry.sdk import metrics as metrics_sdk
 from opentelemetry.sdk.metrics.export import InMemoryMetricReader
+from opentelemetry.sdk.trace import TracerProvider
 from opentelemetry.util._once import Once
+from pydantic import BaseModel
 
 from veadk.consts import default_request_headers
 from veadk.tools.skills_tools.skills_tool import SkillsTool
@@ -89,6 +91,40 @@ def test_portal_metrics_are_recorded_without_apmplus_exporter(
     assert len(recorder.llm_calls) == 1
     assert len(recorder.tool_calls) == 1
     assert len(recorder.skill_calls) == 1
+
+
+def test_tool_backend_labels_are_stable_strings(fresh_global_meter_provider):
+    class CustomBackend(BaseModel):
+        index: str
+
+    reader = InMemoryMetricReader()
+    metrics_api.set_meter_provider(metrics_sdk.MeterProvider(metric_readers=[reader]))
+    recorder = PortalMetricRecorder(name="test-tool-backends")
+    tracer = TracerProvider(shutdown_on_exit=False).get_tracer(__name__)
+    with tracer.start_as_current_span("execute_tool load_knowledgebase"):
+        for backend in (
+            CustomBackend(index="one"),
+            CustomBackend(index="two"),
+            "viking",
+        ):
+            tool = SimpleNamespace(
+                name="load_knowledgebase", custom_metadata={"backend": backend}
+            )
+            recorder.record_tool_call(tool, {}, None)
+            assert tool.custom_metadata["backend"] is backend
+
+    points = [
+        point
+        for resource in reader.get_metrics_data().resource_metrics
+        for scope in resource.scope_metrics
+        for metric in scope.metrics
+        if metric.name == "apmplus_span_latency"
+        for point in metric.data.data_points
+    ]
+    assert {p.attributes["gen_ai_operation_backend"]: p.count for p in points} == {
+        "CustomBackend": 2,
+        "viking": 1,
+    }
 
 
 def test_portal_recorder_uses_default_proxy_without_installing_provider(

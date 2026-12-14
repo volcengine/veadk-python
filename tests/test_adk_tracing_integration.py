@@ -34,6 +34,7 @@ from opentelemetry.util._once import Once
 
 from veadk import Agent
 from veadk.config import settings
+from veadk.tracing.telemetry import telemetry
 from veadk.tracing.telemetry.telemetry import set_common_attributes_on_tool_span
 from veadk.tracing.telemetry.opentelemetry_tracer import OpentelemetryTracer
 from veadk.utils.patches import patch_tracer
@@ -126,6 +127,51 @@ async def _run(runner, session_id, stream=False):
             ),
         )
     ]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("stage", ["span", "metrics"])
+@pytest.mark.parametrize("tool_fails", [False, True])
+async def test_tool_telemetry_preserves_tool_outcome(
+    tracing, monkeypatch, stage, tool_fails
+):
+    tracer, _ = tracing
+    failures = []
+    tool_error = RuntimeError("tool failed")
+
+    async def echo() -> str:
+        if tool_fails:
+            raise tool_error
+        return "ok"
+
+    def fail(*args, **kwargs):
+        failures.append(stage)
+        raise ValueError("telemetry failed")
+
+    if stage == "span":
+        monkeypatch.setitem(telemetry.ATTRIBUTES["tool"], "gen_ai.tool.name", fail)
+    else:
+        monkeypatch.setattr(
+            telemetry.portal_metrics.portal_metric_recorder, "record_tool_call", fail
+        )
+
+    runner = _runner(_ToolModel(model="local"), tracer, [echo])
+    try:
+        if tool_fails:
+            with pytest.raises(RuntimeError) as exc:
+                await _run(runner, "failure")
+            assert exc.value is tool_error
+        else:
+            events = await _run(runner, "success")
+            assert any(
+                part.text == "done"
+                for e in events
+                if e.content
+                for part in e.content.parts
+            )
+        assert failures == [stage]
+    finally:
+        await runner.close()
 
 
 @pytest.mark.asyncio
