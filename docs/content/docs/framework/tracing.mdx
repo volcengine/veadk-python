@@ -202,7 +202,7 @@ VeADK 使用 OpenTelemetry Span 原生起止时间表达执行边界。VeADK Age
 
 首个非空文本、推理或工具调用增量触发一次 TTFT 记录。元数据、空增量、usage、心跳和仅完成时返回的聚合内容不计入。非流式、无输出或未埋点路径省略 TTFT；SDK 模式未知时不从 Runner 配置推导。一个 chunk 可含多个 token，因此这是 SDK 侧观测耗时，不是供应商侧逐 token 时间戳。
 
-同一个值通过现有全局 MeterProvider，在 `gen_ai.chat_completions.streaming_time_to_first_token` Histogram 记录一次，单位为 `s`。维度为 `gen_ai.request.model` 和 `gen_ai.operation.name=chat`。指标不依赖 token usage 或 Trace 采样；导出需要配置指标链路。负时钟间隔省略并产生诊断；真正测得的零值有效。
+同一个值通过现有全局 MeterProvider，在 `gen_ai.chat_completions.streaming_time_to_first_token` Histogram 记录一次，单位为 `s`。每个数据点除 `gen_ai.request.model`、`gen_ai.operation.name=chat` 外，还包含 `user_agent`、`x_client_request_id`、`veadk_source`、`veadk_version` 和 `x_is_encrypted`。指标不依赖 token usage 或 Trace 采样；导出需要配置指标链路。负时钟间隔省略并产生诊断；真正测得的零值有效。
 
 失败模型请求设置原生 Span Status 为 `ERROR`，`error.type` 为 `llm_error`、`timeout` 或 `cancelled`。请求 Span 使用 `request_error`、`timeout` 或 `cancelled`；HTTP 5xx 响应使用 `http_error`。主动关闭生成器不算错误。已观测的 TTFT 在中断后保留，本埋点不添加异常正文。
 
@@ -210,7 +210,7 @@ VeADK 使用 OpenTelemetry Span 原生起止时间表达执行边界。VeADK Age
 
 ## 流式 TPOT
 
-成功的 SDK 流式请求在 `model_request` 上增加 `gen_ai.chat_completions.streaming_time_per_output_token` 浮点秒值，并向同名 Histogram（单位 `s`）记录一次。指标维度沿用 `gen_ai.request.model`、`gen_ai.operation.name=chat`；不复制到父 Span，也不依赖 Trace 采样。
+成功的 SDK 流式请求在 `model_request` 上增加 `gen_ai.chat_completions.streaming_time_per_output_token` 浮点秒值，并向同名 Histogram（单位 `s`）记录一次。指标维度与 TTFT 相同。该值不复制到父 Span，也不依赖 Trace 采样。
 
 `TPOT = 首个到最后一个有效输出增量的接收间隔 / (输出 Token 总数 - 1)`。
 

@@ -204,7 +204,7 @@ Each LiteLLM Chat or Ark Responses SDK request creates a `model_request` client 
 
 The first nonempty text, reasoning, or tool-call delta records TTFT once. Metadata, empty deltas, usage, heartbeats, and completion-only aggregates do not count. Non-streaming, no-output, or uninstrumented paths omit TTFT; unknown SDK mode is not inferred from Runner configuration. One chunk can contain multiple tokens, so this is an SDK-observed duration, not a provider-side per-token timestamp.
 
-The same value is recorded once in the `gen_ai.chat_completions.streaming_time_to_first_token` Histogram, unit `s`, using the existing global MeterProvider. Dimensions are `gen_ai.request.model` and `gen_ai.operation.name=chat`. Metrics do not depend on token usage or trace sampling; export requires a configured metrics pipeline. Negative wall-clock intervals are omitted with a diagnostic; genuine measured zero is valid.
+The same value is recorded once in the `gen_ai.chat_completions.streaming_time_to_first_token` Histogram, unit `s`, using the existing global MeterProvider. Alongside `gen_ai.request.model` and `gen_ai.operation.name=chat`, each measurement carries `user_agent`, `x_client_request_id`, `veadk_source`, `veadk_version`, and `x_is_encrypted`. Metrics do not depend on token usage or trace sampling; export requires a configured metrics pipeline. Negative wall-clock intervals are omitted with a diagnostic; genuine measured zero is valid.
 
 Failed model requests set native Span Status to `ERROR` and `error.type` to `llm_error`, `timeout`, or `cancelled`. Request spans use `request_error`, `timeout`, or `cancelled`; HTTP 5xx responses use `http_error`. Explicit generator closure is not an error. Already observed TTFT survives interruption, and exception text is not added by this instrumentation.
 
@@ -212,7 +212,7 @@ The instrumentation does not export custom `veadk.request.*` or `veadk.model.*` 
 
 ## Streaming TPOT
 
-A successful SDK stream adds floating-point seconds in `gen_ai.chat_completions.streaming_time_per_output_token` to `model_request` and records one sample in the same-name Histogram (unit `s`). Dimensions remain `gen_ai.request.model` and `gen_ai.operation.name=chat`. The value is not copied to parent spans, and metrics do not depend on trace sampling.
+A successful SDK stream adds floating-point seconds in `gen_ai.chat_completions.streaming_time_per_output_token` to `model_request` and records one sample in the same-name Histogram (unit `s`). The histogram uses the same dimensions as TTFT. The value is not copied to parent spans, and metrics do not depend on trace sampling.
 
 `TPOT = receipt interval from the first to the last effective output delta / (total output tokens - 1)`.
 
