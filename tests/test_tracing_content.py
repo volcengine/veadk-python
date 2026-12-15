@@ -213,6 +213,61 @@ def test_trace_call_llm_request_sentinel_does_not_require_system_event(monkeypat
         assert _event_count(span, "gen_ai.choice") == 2
 
 
+def test_trace_call_llm_does_not_replay_partially_written_requests(monkeypatch):
+    monkeypatch.setenv("OBSERVABILITY_OPENTELEMETRY_TRACE_CONTENT", "true")
+
+    with _start_test_span("call_llm") as span:
+        add_event = span.add_event
+        attempts = []
+
+        def fail_user_once(name, *args, **kwargs):
+            if name == "gen_ai.user.message":
+                attempts.append(name)
+                if len(attempts) == 1:
+                    raise ValueError("event write failed")
+            return add_event(name, *args, **kwargs)
+
+        monkeypatch.setattr(span, "add_event", fail_user_once)
+        for _ in range(2):
+            telemetry.trace_call_llm(
+                _FakeInvocationContext(),
+                "event-id",
+                _FakeLlmRequest(),
+                _FakeLlmResponse(),
+            )
+
+        assert attempts == ["gen_ai.user.message"]
+        assert _event_count(span, "gen_ai.system.message") == 1
+        assert _event_count(span, "gen_ai.choice") == 2
+
+
+def test_trace_call_llm_retries_request_extraction_before_any_write(monkeypatch):
+    monkeypatch.setenv("OBSERVABILITY_OPENTELEMETRY_TRACE_CONTENT", "true")
+    extract = telemetry.ATTRIBUTES["llm"]["gen_ai.messages"]
+    attempts = []
+
+    def fail_first(params):
+        attempts.append(params.event_id)
+        if len(attempts) == 1:
+            raise ValueError("request extraction failed")
+        return extract(params)
+
+    monkeypatch.setitem(telemetry.ATTRIBUTES["llm"], "gen_ai.messages", fail_first)
+    with _start_test_span("call_llm") as span:
+        for event_id in ("first", "second", "third"):
+            telemetry.trace_call_llm(
+                _FakeInvocationContext(),
+                event_id,
+                _FakeLlmRequest(),
+                _FakeLlmResponse(),
+            )
+
+        assert attempts == ["first", "second"]
+        assert _event_count(span, "gen_ai.system.message") == 1
+        assert _event_count(span, "gen_ai.user.message") == 1
+        assert _event_count(span, "gen_ai.choice") == 3
+
+
 def test_trace_call_llm_records_request_events_for_each_span(monkeypatch):
     monkeypatch.delenv("OBSERVABILITY_OPENTELEMETRY_TRACE_CONTENT", raising=False)
 
@@ -286,6 +341,41 @@ def test_trace_call_llm_skips_content_when_env_false(monkeypatch):
         assert "gen_ai.tool.message" not in _event_names(span)
         assert "gen_ai.assistant.message" not in _event_names(span)
         assert "gen_ai.choice" not in _event_names(span)
+
+
+def test_tool_common_attribute_failure_preserves_later_fields_and_tokens(monkeypatch):
+    monkeypatch.setenv("OBSERVABILITY_OPENTELEMETRY_TRACE_CONTENT", "true")
+    usage = _FakeMetricRecorder()
+    monkeypatch.setattr(
+        telemetry.portal_metrics.portal_metric_recorder,
+        "apmplus_tool_token_usage",
+        usage,
+    )
+    with _start_test_span("invocation") as parent:
+        parent.set_attribute("gen_ai.user.id", "user")
+        parent.set_attribute("gen_ai.session.id", "session")
+        token = context_api.attach(
+            context_api.set_value("invocation_span_instance", parent)
+        )
+        try:
+            with _start_test_span("execute_tool lookup") as span:
+                set_attribute = span.set_attribute
+
+                def fail_user_id(key, value):
+                    if key == "gen_ai.user.id":
+                        raise ValueError("attribute write failed")
+                    set_attribute(key, value)
+
+                monkeypatch.setattr(span, "set_attribute", fail_user_id)
+                telemetry.trace_tool_call(_FakeTool(), {}, _FakeFunctionResponseEvent())
+        finally:
+            context_api.detach(token)
+
+    assert "gen_ai.user.id" not in span.attributes
+    assert span.attributes["gen_ai.session.id"] == "session"
+    assert span.attributes["gen_ai.span.kind"] == "tool"
+    assert span.attributes["gen_ai.tool.name"] == "lookup"
+    assert {attrs["token_type"] for _, attrs in usage.records} == {"input", "output"}
 
 
 def test_trace_tool_call_skips_content_when_env_false(monkeypatch):

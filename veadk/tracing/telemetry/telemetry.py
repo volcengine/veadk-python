@@ -31,7 +31,7 @@ from veadk.tracing.telemetry.attributes.extractors.types import (
 )
 from veadk.tracing.telemetry.content_tracing import should_trace_content
 from veadk.tracing.telemetry import portal_metrics
-from veadk.utils.logger import get_logger
+from veadk.utils.logger import get_logger, safe_warning
 from veadk.utils.misc import safe_json_serialize
 
 logger = get_logger(__name__)
@@ -288,8 +288,10 @@ def set_common_attributes_on_model_span(
         for attr_name, attr_extractor in common_attributes.items():
             value = attr_extractor(**kwargs)
             current_span.set_attribute(attr_name, value)
-    except Exception as e:
-        logger.error(f"Failed to set common attributes for spans: {e}")
+    except Exception as exc:
+        safe_warning(
+            logger, "Failed to record common model attributes (%s)", type(exc).__name__
+        )
 
 
 def set_common_attributes_on_tool_span(current_span: _Span) -> None:
@@ -313,7 +315,17 @@ def set_common_attributes_on_tool_span(current_span: _Span) -> None:
             and invocation_span_name.startswith(("invocation", "invoke_workflow"))
             and attr_name in invocation_span_attributes
         ):
-            current_span.set_attribute(attr_name, invocation_span_attributes[attr_name])
+            try:
+                current_span.set_attribute(
+                    attr_name, invocation_span_attributes[attr_name]
+                )
+            except Exception as exc:
+                safe_warning(
+                    logger,
+                    "Failed to record tool span attribute %s (%s)",
+                    attr_name,
+                    type(exc).__name__,
+                )
 
 
 def trace_tool_call(
@@ -341,21 +353,36 @@ def trace_tool_call(
         args: Dictionary of arguments passed to the tool function
         function_response_event: Event containing the tool's execution response
     """
-    from veadk.skills.telemetry import record_adk_load
+    # ADK calls this hook in a finally block. Keep the tool result or exception
+    # intact even if one of the telemetry signals fails.
+    try:
+        from veadk.skills.telemetry import record_adk_load
 
-    record_adk_load(tool, function_response_event)
-    span = trace.get_current_span()
+        record_adk_load(tool, function_response_event)
+        span = trace.get_current_span()
+        set_common_attributes_on_tool_span(current_span=span)  # type: ignore
 
-    set_common_attributes_on_tool_span(current_span=span)  # type: ignore
+        tool_attributes_mapping = get_attributes("tool")
+        params = ToolAttributesParams(tool, args, function_response_event)
 
-    tool_attributes_mapping = get_attributes("tool")
-    params = ToolAttributesParams(tool, args, function_response_event)
+        for attr_name, attr_extractor in tool_attributes_mapping.items():
+            try:
+                response: ExtractorResponse = attr_extractor(params)
+                ExtractorResponse.update_span(span, attr_name, response)
+            except Exception as exc:
+                safe_warning(
+                    logger,
+                    "Failed to record tool span attribute %s (%s)",
+                    attr_name,
+                    type(exc).__name__,
+                )
+    except Exception as exc:
+        safe_warning(logger, "Failed to record tool span (%s)", type(exc).__name__)
 
-    for attr_name, attr_extractor in tool_attributes_mapping.items():
-        response: ExtractorResponse = attr_extractor(params)
-        ExtractorResponse.update_span(span, attr_name, response)
-
-    _upload_tool_call_metrics(tool, args, function_response_event)
+    try:
+        _upload_tool_call_metrics(tool, args, function_response_event)
+    except Exception as exc:
+        safe_warning(logger, "Failed to record tool metrics (%s)", type(exc).__name__)
 
 
 def trace_call_llm(
@@ -389,6 +416,27 @@ def trace_call_llm(
         llm_response: The response object received from the language model
         span: The owning call_llm span supplied by newer ADK releases
     """
+    # ADK can call this hook while unwinding an interrupted stream.
+    try:
+        _record_llm_span(invocation_context, event_id, llm_request, llm_response, span)
+    except Exception as exc:
+        safe_warning(logger, "Failed to record LLM span (%s)", type(exc).__name__)
+
+    try:
+        _upload_call_llm_metrics(
+            invocation_context, event_id, llm_request, llm_response
+        )
+    except Exception as exc:
+        safe_warning(logger, "Failed to record LLM metrics (%s)", type(exc).__name__)
+
+
+def _record_llm_span(
+    invocation_context: InvocationContext,
+    event_id: str,
+    llm_request: LlmRequest,
+    llm_response: LlmResponse,
+    span: Span | None,
+) -> None:
     # Newer ADK releases pass the owning ``call_llm`` span explicitly because
     # the current span is the nested model-instrumentation span at this point.
     # Older ADK releases only pass the original four arguments.
@@ -438,16 +486,20 @@ def trace_call_llm(
         ):
             continue
 
-        response: ExtractorResponse = attr_extractor(params)
-        ExtractorResponse.update_span(span, attr_name, response)
-
-        # ADK invokes this hook once for every streamed response chunk. Request
-        # events belong to the call_llm span, so emit them only on the first
-        # chunk while continuing to record response choices for every chunk.
-        if attr_name == "gen_ai.messages":
-            setattr(span, _LLM_REQUEST_EVENTS_RECORDED_ATTR, True)
-
-    _upload_call_llm_metrics(invocation_context, event_id, llm_request, llm_response)
+        try:
+            response: ExtractorResponse = attr_extractor(params)
+            if attr_name == "gen_ai.messages":
+                # Extraction can be retried, but a failed batch write may have
+                # already appended events. Never replay it on a later chunk.
+                setattr(span, _LLM_REQUEST_EVENTS_RECORDED_ATTR, True)
+            ExtractorResponse.update_span(span, attr_name, response)
+        except Exception as exc:
+            safe_warning(
+                logger,
+                "Failed to record LLM span attribute %s (%s)",
+                attr_name,
+                type(exc).__name__,
+            )
 
 
 # Do not modify this function
