@@ -354,8 +354,16 @@ def trace_tool_call(
         params = ToolAttributesParams(tool, args, function_response_event)
 
         for attr_name, attr_extractor in tool_attributes_mapping.items():
-            response: ExtractorResponse = attr_extractor(params)
-            ExtractorResponse.update_span(span, attr_name, response)
+            try:
+                response: ExtractorResponse = attr_extractor(params)
+                ExtractorResponse.update_span(span, attr_name, response)
+            except Exception as exc:
+                safe_warning(
+                    logger,
+                    "Failed to record tool span attribute %s (%s)",
+                    attr_name,
+                    type(exc).__name__,
+                )
     except Exception as exc:
         safe_warning(logger, "Failed to record tool span (%s)", type(exc).__name__)
 

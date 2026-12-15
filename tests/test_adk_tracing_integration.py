@@ -17,6 +17,7 @@
 import asyncio
 import json
 from pathlib import Path
+from types import SimpleNamespace
 
 import pytest
 from google.adk.agents.run_config import RunConfig, StreamingMode
@@ -48,18 +49,19 @@ class _ToolModel(BaseLlm):
                 content=types.ModelContent(parts=[types.Part(text="working")]),
                 partial=True,
             )
-        has_response = any(
-            part.function_response
+        responses = [
+            part.function_response.response
             for content in llm_request.contents
             for part in content.parts or []
-        )
-        part = (
-            types.Part(text="done")
-            if has_response
-            else types.Part(
+            if part.function_response is not None
+        ]
+        if responses:
+            assert responses == [{"result": "ok"}]
+            part = types.Part(text="done")
+        else:
+            part = types.Part(
                 function_call=types.FunctionCall(id="echo-1", name="echo", args={})
             )
-        )
         yield LlmResponse(
             content=types.ModelContent(parts=[part]),
             usage_metadata=types.GenerateContentResponseUsageMetadata(
@@ -130,13 +132,15 @@ async def _run(runner, session_id, stream=False):
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize("stage", ["span", "metrics"])
+@pytest.mark.parametrize("stage", ["gen_ai.tool.name", "gen_ai.tool.output", "metrics"])
 @pytest.mark.parametrize("tool_fails", [False, True])
 async def test_tool_telemetry_preserves_tool_outcome(
     tracing, monkeypatch, stage, tool_fails
 ):
-    tracer, _ = tracing
+    tracer, exported = tracing
+    monkeypatch.setenv("OBSERVABILITY_OPENTELEMETRY_TRACE_CONTENT", "true")
     failures = []
+    tool_latencies = []
     tool_error = RuntimeError("tool failed")
 
     async def echo() -> str:
@@ -148,12 +152,19 @@ async def test_tool_telemetry_preserves_tool_outcome(
         failures.append(stage)
         raise ValueError("telemetry failed")
 
-    if stage == "span":
-        monkeypatch.setitem(telemetry.ATTRIBUTES["tool"], "gen_ai.tool.name", fail)
-    else:
-        monkeypatch.setattr(
-            telemetry.portal_metrics.portal_metric_recorder, "record_tool_call", fail
-        )
+    def record_latency(value, attributes):
+        if attributes["gen_ai_operation_type"] == "tool":
+            tool_latencies.append(attributes["gen_ai_operation_name"])
+            if stage == "metrics":
+                fail()
+
+    monkeypatch.setattr(
+        telemetry.portal_metrics.portal_metric_recorder,
+        "apmplus_span_latency",
+        SimpleNamespace(record=record_latency),
+    )
+    if stage != "metrics":
+        monkeypatch.setitem(telemetry.ATTRIBUTES["tool"], stage, fail)
 
     runner = _runner(_ToolModel(model="local"), tracer, [echo])
     try:
@@ -170,6 +181,17 @@ async def test_tool_telemetry_preserves_tool_outcome(
                 for part in e.content.parts
             )
         assert failures == [stage]
+        assert tool_latencies == ["echo"]
+        (tool_span,) = [
+            span
+            for span in exported.get_finished_spans()
+            if span.name == "execute_tool echo"
+        ]
+        assert tool_span.attributes["gen_ai.span.kind"] == "tool"
+        if stage == "metrics":
+            assert tool_span.attributes["gen_ai.tool.name"] == "echo"
+            assert "gen_ai.tool.input" in tool_span.attributes
+            assert "gen_ai.tool.output" in tool_span.attributes
     finally:
         await runner.close()
 
