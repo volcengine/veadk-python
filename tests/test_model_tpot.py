@@ -32,6 +32,7 @@ from opentelemetry.sdk.trace import TracerProvider
 from opentelemetry.sdk.trace.export import SimpleSpanProcessor
 from opentelemetry.sdk.trace.export.in_memory_span_exporter import InMemorySpanExporter
 
+from veadk.consts import VERSION
 from veadk.tracing.telemetry import portal_metrics, timing
 
 TPOT = portal_metrics.Meters.LLM_STREAMING_TIME_PER_OUTPUT_TOKEN
@@ -97,6 +98,9 @@ def test_tpot_excludes_usage_and_cleanup_tail_and_records_once(recorded):
     assert dict(point.attributes) == {
         "gen_ai.request.model": "test",
         "gen_ai.operation.name": "chat",
+        "veadk_source": "veadk",
+        "veadk_version": VERSION,
+        "user_agent": f"VeADK/{VERSION}",
     }
 
 

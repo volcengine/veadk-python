@@ -29,9 +29,22 @@ from opentelemetry import metrics as metrics_api
 from opentelemetry import trace
 from opentelemetry.metrics._internal import Meter
 
+from veadk.consts import default_request_headers
 from veadk.utils.logger import get_logger
 
 logger = get_logger(__name__)
+
+
+def _metric_attributes(attributes: dict[str, Any]) -> dict[str, Any]:
+    """Attach VeADK identity before the global provider aggregates metrics."""
+    headers = default_request_headers()
+    return {
+        **attributes,
+        "veadk_source": headers["veadk-source"],
+        "veadk_version": headers["veadk-version"],
+        "user_agent": headers["User-Agent"],
+    }
+
 
 _GEN_AI_CLIENT_OPERATION_DURATION_BUCKETS = [
     0.01,
@@ -247,12 +260,12 @@ class PortalMetricRecorder:
     def record_skill_download(self, attributes: dict[str, str]) -> None:
         """Count skill download observations without affecting tool results."""
         with suppress(Exception):
-            self.skill_download_counter.add(1, attributes)
+            self.skill_download_counter.add(1, _metric_attributes(attributes))
 
     def record_skill_load(self, attributes: dict[str, str]) -> None:
         """Count skill load observations without affecting tool results."""
         with suppress(Exception):
-            self.skill_load_counter.add(1, attributes)
+            self.skill_load_counter.add(1, _metric_attributes(attributes))
 
     @property
     def provider(self) -> metrics_api.MeterProvider:
@@ -267,10 +280,12 @@ class PortalMetricRecorder:
         try:
             self.streaming_time_to_first_token.record(
                 duration,
-                attributes={
-                    "gen_ai.request.model": model,
-                    "gen_ai.operation.name": "chat",
-                },
+                attributes=_metric_attributes(
+                    {
+                        "gen_ai.request.model": model,
+                        "gen_ai.operation.name": "chat",
+                    }
+                ),
             )
         except Exception:
             # Telemetry must not replace model output or expose backend details.
@@ -281,10 +296,12 @@ class PortalMetricRecorder:
         try:
             self.streaming_time_per_output_token.record(
                 duration,
-                attributes={
-                    "gen_ai.request.model": model,
-                    "gen_ai.operation.name": "chat",
-                },
+                attributes=_metric_attributes(
+                    {
+                        "gen_ai.request.model": model,
+                        "gen_ai.operation.name": "chat",
+                    }
+                ),
             )
         except Exception:
             logger.warning("Failed to record model TPOT metric")
@@ -321,14 +338,16 @@ class PortalMetricRecorder:
             and invocation_context.run_config.streaming_mode != StreamingMode.NONE
         )
         server_address = getattr(invocation_context.agent, "model_api_base", "unknown")
-        attributes = {
-            "gen_ai_system": "volcengine",
-            "gen_ai_response_model": llm_request.model,
-            "gen_ai_operation_name": "chat",
-            "gen_ai_operation_type": "llm",
-            "stream": is_streaming,
-            "server_address": server_address,
-        }  # required by Volcengine APMPlus
+        attributes = _metric_attributes(
+            {
+                "gen_ai_system": "volcengine",
+                "gen_ai_response_model": llm_request.model,
+                "gen_ai_operation_name": "chat",
+                "gen_ai_operation_type": "llm",
+                "stream": is_streaming,
+                "server_address": server_address,
+            }
+        )  # required by Volcengine APMPlus
 
         if llm_response.usage_metadata:
             # llm invocation number += 1
@@ -425,11 +444,13 @@ class PortalMetricRecorder:
             # Backend instances can be unhashable and their repr can expose configuration.
             operation_backend = type(backend).__name__
 
-        attributes = {
-            "gen_ai_operation_name": operation_name,
-            "gen_ai_operation_type": operation_type,
-            "gen_ai_operation_backend": operation_backend,
-        }
+        attributes = _metric_attributes(
+            {
+                "gen_ai_operation_name": operation_name,
+                "gen_ai_operation_type": operation_type,
+                "gen_ai_operation_backend": operation_backend,
+            }
+        )
 
         if hasattr(span, "start_time") and self.apmplus_span_latency:
             # span 耗时
@@ -467,20 +488,22 @@ class PortalMetricRecorder:
         result: str,
     ) -> None:
         """Record latency and result attributes for a skill invocation."""
-        attributes = {
-            "skill_name": skill_name,
-            "tool_name": tool_name,
-            "skill_space_id": (
-                skill.skill_space_id
-                if skill and getattr(skill, "skill_space_id", None)
-                else ""
-            ),
-            "skill_id": skill.id if skill and getattr(skill, "id", None) else "",
-            "gen_ai.operation.name": "execute_skill",
-            "error_type": (
-                "skill_execution_error" if result.startswith("Error:") else ""
-            ),
-        }
+        attributes = _metric_attributes(
+            {
+                "skill_name": skill_name,
+                "tool_name": tool_name,
+                "skill_space_id": (
+                    skill.skill_space_id
+                    if skill and getattr(skill, "skill_space_id", None)
+                    else ""
+                ),
+                "skill_id": skill.id if skill and getattr(skill, "id", None) else "",
+                "gen_ai.operation.name": "execute_skill",
+                "error_type": (
+                    "skill_execution_error" if result.startswith("Error:") else ""
+                ),
+            }
+        )
 
         latency_seconds = 0.0
         if hasattr(span, "start_time"):
