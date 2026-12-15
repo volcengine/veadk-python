@@ -315,7 +315,17 @@ def set_common_attributes_on_tool_span(current_span: _Span) -> None:
             and invocation_span_name.startswith(("invocation", "invoke_workflow"))
             and attr_name in invocation_span_attributes
         ):
-            current_span.set_attribute(attr_name, invocation_span_attributes[attr_name])
+            try:
+                current_span.set_attribute(
+                    attr_name, invocation_span_attributes[attr_name]
+                )
+            except Exception as exc:
+                safe_warning(
+                    logger,
+                    "Failed to record tool span attribute %s (%s)",
+                    attr_name,
+                    type(exc).__name__,
+                )
 
 
 def trace_tool_call(
@@ -478,12 +488,11 @@ def _record_llm_span(
 
         try:
             response: ExtractorResponse = attr_extractor(params)
-            ExtractorResponse.update_span(span, attr_name, response)
-
-            # A later chunk may retry a failed request event. Mark it only
-            # after a successful write so subsequent chunks skip duplicates.
             if attr_name == "gen_ai.messages":
+                # Extraction can be retried, but a failed batch write may have
+                # already appended events. Never replay it on a later chunk.
                 setattr(span, _LLM_REQUEST_EVENTS_RECORDED_ATTR, True)
+            ExtractorResponse.update_span(span, attr_name, response)
         except Exception as exc:
             safe_warning(
                 logger,
