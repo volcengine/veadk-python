@@ -13,13 +13,14 @@
 # limitations under the License.
 
 
+import json
+
 from google.adk.agents.run_config import StreamingMode
-from google.genai import types
 from veadk.tracing.telemetry.attributes.extractors.types import (
     ExtractorResponse,
     LLMAttributesParams,
 )
-from veadk.tracing.telemetry.message_parts import content_part, event_fields
+from veadk.tracing.telemetry.message_parts import content_part, event_fields, media_part
 from veadk.utils.misc import safe_json_serialize
 
 
@@ -237,75 +238,149 @@ def llm_gen_ai_system_instructions(params: LLMAttributesParams) -> ExtractorResp
     return ExtractorResponse(content=safe_json_serialize(parts) if parts else None)
 
 
-def _tool_call_fields(prefix: str, call: types.FunctionCall) -> dict:
-    return {
-        f"{prefix}.id": call.id or "<unknown_function_call_id>",
-        f"{prefix}.type": "function",
-        f"{prefix}.function.name": call.name or "<unknown_function_name>",
-        f"{prefix}.function.arguments": safe_json_serialize(call.args or {}),
-    }
-
-
-def _indexed_message(content: types.Content, prefix: str, start: int = 0) -> list[dict]:
-    """Keep the indexed prompt and completion fields used by existing evaluators."""
-    messages = []
-    for part in content.parts or []:
-        key = f"{prefix}.{start + len(messages)}"
-        message = {f"{key}.role": content.role}
-        if value := content_part(part):
-            if value["type"] == "text":
-                message[f"{key}.content"] = value["content"]
-            else:
-                message.update({f"{key}.{name}": item for name, item in value.items()})
-        elif part.function_call:
-            message.update(_tool_call_fields(f"{key}.tool_calls.0", part.function_call))
-        elif part.function_response:
-            message[f"{key}.content"] = str(part.function_response.response)
-        else:
-            continue
-        messages.append(message)
-    return messages
-
-
 def llm_gen_ai_prompt(params: LLMAttributesParams) -> ExtractorResponse:
-    """Extract prompt attributes without shifting the first user message."""
+    """Extract structured prompt data for span attributes.
+
+    Processes the complete conversation history from the LLM request
+    and structures it into indexed prompt messages with role, content,
+    and metadata information for analysis and debugging.
+
+    Args:
+        params: LLM execution parameters containing request content
+
+    Returns:
+        ExtractorResponse: Response containing list of structured prompt messages
+    """
+    # a part is a message
     messages: list[dict] = []
+    idx = 0
+    files = []
+
     for content in params.llm_request.contents or []:
-        messages.extend(_indexed_message(content, "gen_ai.prompt", len(messages)))
+        if content.parts:
+            for part in content.parts:
+                message = {}
+                # text part
+                if part.text:
+                    message[f"gen_ai.prompt.{idx}.role"] = content.role
+                    message[f"gen_ai.prompt.{idx}.content"] = part.text
+                    if getattr(part, "thought", False):
+                        message[f"gen_ai.prompt.{idx}.type"] = "reasoning"
+                # function response
+                if part.function_response:
+                    message[f"gen_ai.prompt.{idx}.role"] = content.role
+                    message[f"gen_ai.prompt.{idx}.content"] = (
+                        str(part.function_response.response)
+                        if part.function_response
+                        else "<unknown_function_response>"
+                    )
+                # function call
+                if part.function_call:
+                    message[f"gen_ai.prompt.{idx}.tool_calls.0.id"] = (
+                        part.function_call.id
+                        if part.function_call.id
+                        else "<unkown_function_call_id>"
+                    )
+                    message[f"gen_ai.prompt.{idx}.tool_calls.0.type"] = "function"
+                    message[f"gen_ai.prompt.{idx}.tool_calls.0.function.name"] = (
+                        part.function_call.name
+                        if part.function_call.name
+                        else "<unknown_function_name>"
+                    )
+                    message[f"gen_ai.prompt.{idx}.tool_calls.0.function.arguments"] = (
+                        safe_json_serialize(part.function_call.args)
+                        if part.function_call.args
+                        else json.dumps({})
+                    )
+                if part.inline_data:
+                    message[f"gen_ai.prompt.{idx}.role"] = content.role
+                    message.update(
+                        event_fields(
+                            f"gen_ai.prompt.{idx}", media_part(part.inline_data)
+                        )
+                    )
+                elif file_data := getattr(part, "file_data", None):
+                    files.append({"role": content.role, **media_part(file_data)})
+
+                if message:
+                    messages.append(message)
+                    idx += 1
+
+    # File references used to be skipped. Preserve all existing indexes for
+    # evaluators and keep the original part order in the message events.
+    for media in files:
+        messages.append(event_fields(f"gen_ai.prompt.{len(messages)}", media))
+
     return ExtractorResponse(content=messages)
 
 
 def llm_gen_ai_completion(params: LLMAttributesParams) -> ExtractorResponse:
-    """Extract text, reasoning, media and tool calls from the model response."""
+    """Extract structured completion data for span attributes.
+
+    Processes the model's response content and structures it into
+    indexed completion messages with role, content, and tool call
+    information for analysis and evaluation.
+
+    Args:
+        params: LLM execution parameters containing response content
+
+    Returns:
+        ExtractorResponse: Response containing list of structured completion messages
+    """
+    messages = []
+
     content = params.llm_response.content
-    messages = _indexed_message(content, "gen_ai.completion") if content else []
+    if content and content.parts:
+        for idx, part in enumerate(content.parts):
+            message = {}
+            if part.text:
+                message[f"gen_ai.completion.{idx}.role"] = content.role
+                message[f"gen_ai.completion.{idx}.content"] = part.text
+                if getattr(part, "thought", False):
+                    message[f"gen_ai.completion.{idx}.type"] = "reasoning"
+            elif part.function_call:
+                message[f"gen_ai.completion.{idx}.role"] = content.role
+                message[f"gen_ai.completion.{idx}.tool_calls.0.id"] = (
+                    part.function_call.id
+                    if part.function_call.id
+                    else "<unkown_function_call_id>"
+                )
+                message[f"gen_ai.completion.{idx}.tool_calls.0.type"] = "function"
+                message[f"gen_ai.completion.{idx}.tool_calls.0.function.name"] = (
+                    part.function_call.name
+                    if part.function_call.name
+                    else "<unknown_function_name>"
+                )
+                message[f"gen_ai.completion.{idx}.tool_calls.0.function.arguments"] = (
+                    safe_json_serialize(part.function_call.args)
+                    if part.function_call.args
+                    else json.dumps({})
+                )
+
+            elif media := content_part(part):
+                message[f"gen_ai.completion.{idx}.role"] = content.role
+                message.update(event_fields(f"gen_ai.completion.{idx}", media))
+
+            if message:
+                messages.append(message)
     return ExtractorResponse(content=messages)
 
 
-def _message_fields(content: types.Content, prefix: str = "") -> dict:
-    """Represent a single message in a request or choice event."""
-    fields = {f"{prefix}role": content.role}
-    part_index = tool_index = 0
-    for part in content.parts or []:
-        if value := content_part(part):
-            if len(content.parts) == 1 and value["type"] == "text":
-                fields[f"{prefix}content"] = value["content"]
-            else:
-                fields.update(event_fields(f"{prefix}parts.{part_index}", value))
-                part_index += 1
-        elif part.function_call:
-            fields.update(
-                _tool_call_fields(
-                    f"{prefix}tool_calls.{tool_index}", part.function_call
-                )
-            )
-            tool_index += 1
-    return fields
-
-
 def llm_gen_ai_messages(params: LLMAttributesParams) -> ExtractorResponse:
-    """Extract nonempty system, user, tool and assistant events."""
+    """Extract complete conversation messages as structured events.
+
+    Processes the entire conversation context including system instructions,
+    user messages, tool messages, and assistant responses into structured
+    events for comprehensive conversation flow analysis.
+
+    Args:
+        params: LLM execution parameters containing request content
+
+    Returns:
+        ExtractorResponse: Event list response containing structured conversation events
+    """
     events = []
+
     system_parts = _system_parts(params)
     if system_parts:
         system = {"role": "system"}
@@ -316,26 +391,65 @@ def llm_gen_ai_messages(params: LLMAttributesParams) -> ExtractorResponse:
                 system.update(event_fields(f"parts.{index}", value))
         events.append({"gen_ai.system.message": system})
 
-    for content in params.llm_request.contents or []:
-        if not content or not content.parts:
-            continue
-        if content.role == "user":
-            for part in content.parts:
-                if response := part.function_response:
-                    events.append(
-                        {
-                            "gen_ai.tool.message": {
-                                "role": "tool",
-                                "id": response.id,
-                                "content": safe_json_serialize(response.response),
-                            }
-                        }
-                    )
-            user = _message_fields(content)
-            if len(user) > 1:
-                events.append({"gen_ai.user.message": user})
-        elif content.role == "model":
-            events.append({"gen_ai.assistant.message": _message_fields(content)})
+    # user, tool, and assistant message
+    if params.llm_request and params.llm_request.contents:
+        for content in params.llm_request.contents:
+            if content and content.parts:
+                # content.role == "user"
+                #   part.function_response -> gen_ai.tool.message
+                #   not part.function_response -> gen_ai.user.message
+                # content.role == "model" -> gen_ai.assistant.message
+                if content.role == "user":
+                    user_event = {}
+                    user_event["gen_ai.user.message"] = {"role": content.role}
+                    for idx, part in enumerate(content.parts):
+                        if part.function_response:
+                            events.append(
+                                {
+                                    "gen_ai.tool.message": {
+                                        "role": "tool",
+                                        "id": part.function_response.id,
+                                        "content": safe_json_serialize(
+                                            part.function_response.response
+                                        ),
+                                    }
+                                }
+                            )
+                        elif value := content_part(part):
+                            if len(content.parts) == 1 and value["type"] == "text":
+                                user_event["gen_ai.user.message"]["content"] = part.text
+                            else:
+                                user_event["gen_ai.user.message"].update(
+                                    event_fields(f"parts.{idx}", value)
+                                )
+                    # in case of only function response
+                    if len(user_event["gen_ai.user.message"].items()) > 1:
+                        events.append(user_event)
+                elif content.role == "model":
+                    event = {}
+                    event["gen_ai.assistant.message"] = {"role": content.role}
+                    for idx, part in enumerate(content.parts):
+                        if value := content_part(part):
+                            event["gen_ai.assistant.message"].update(
+                                event_fields(f"parts.{idx}", value)
+                            )
+                        if part.function_call:
+                            event["gen_ai.assistant.message"].update(
+                                {
+                                    "tool_calls.0.id": str(part.function_call.id),
+                                    "tool_calls.0.type": "function",
+                                    "tool_calls.0.function.name": part.function_call.name
+                                    if part.function_call.name
+                                    else "<unknown_function_name>",
+                                    "tool_calls.0.function.arguments": safe_json_serialize(
+                                        part.function_call.args
+                                    )
+                                    if part.function_call.args
+                                    else json.dumps({}),
+                                }
+                            )
+                    events.append(event)
+
     return ExtractorResponse(type="event_list", content=events)
 
 
@@ -509,9 +623,72 @@ def llm_gen_ai_span_kind(params: LLMAttributesParams) -> ExtractorResponse:
 
 
 def llm_gen_ai_choice(params: LLMAttributesParams) -> ExtractorResponse:
-    """Use the same part representation for assistant history and model output."""
+    """Extract model choice data as span events.
+
+    Processes the model's response content and creates choice events
+    containing response metadata, content, and tool calls for
+    detailed response analysis.
+
+    Args:
+        params: LLM execution parameters containing response content
+
+    Returns:
+        ExtractorResponse: Event response containing structured choice data
+    """
+    message = {}
+
+    # parse content to build a message
     content = params.llm_response.content
-    message = _message_fields(content, "message.") if content and content.parts else {}
+    if content and content.parts:
+        message = {"message.role": content.role}
+
+        if len(content.parts) == 1:
+            part = content.parts[0]
+            if part.text and not getattr(part, "thought", False):
+                message["message.content"] = part.text
+            elif value := content_part(part):
+                message.update(event_fields("message.parts.0", value))
+            elif part.function_call:
+                message["message.tool_calls.0.id"] = (
+                    part.function_call.id
+                    if part.function_call.id
+                    else "<unkown_function_call_id>"
+                )
+                message["message.tool_calls.0.type"] = "function"
+                message["message.tool_calls.0.function.name"] = (
+                    part.function_call.name
+                    if part.function_call.name
+                    else "<unknown_function_name>"
+                )
+                message["message.tool_calls.0.function.arguments"] = (
+                    safe_json_serialize(part.function_call.args)
+                    if part.function_call.args
+                    else json.dumps({})
+                )
+        else:
+            for idx, part in enumerate(content.parts):
+                if value := content_part(part):
+                    message.update(event_fields(f"message.parts.{idx}", value))
+
+                # parse tool_calls
+                if part.function_call:
+                    message["message.tool_calls.0.id"] = (
+                        part.function_call.id
+                        if part.function_call.id
+                        else "<unkown_function_call_id>"
+                    )
+                    message["message.tool_calls.0.type"] = "function"
+                    message["message.tool_calls.0.function.name"] = (
+                        part.function_call.name
+                        if part.function_call.name
+                        else "<unknown_function_name>"
+                    )
+                    message["message.tool_calls.0.function.arguments"] = (
+                        safe_json_serialize(part.function_call.args)
+                        if part.function_call.args
+                        else json.dumps({})
+                    )
+
     return ExtractorResponse(type="event", content=message)
 
 

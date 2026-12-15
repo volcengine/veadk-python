@@ -83,6 +83,8 @@ VeADK 的 Span 属性命名和值规范遵循 [OpenTelemetry](https://openteleme
 
 开启内容采集时，输入和输出均区分正文（`text`）与推理内容（`reasoning`）。文件引用（`uri`）保留去除用户凭据、查询参数和片段标识的路径。内联附件（`blob`）仅记录可用的 MIME 类型、模态和字节数。附件提供的远程链接可作为文件引用。
 
+为保持已有 `gen_ai.prompt.<序号>` 属性的索引不变，新增的 `file_data` 引用排在原有属性之后。需要还原附件与正文的顺序时，请读取消息事件中的 `parts`。
+
 根 Span 按模型调用累计 `gen_ai.usage.input_tokens`、`gen_ai.usage.output_tokens` 和 `gen_ai.usage.total_tokens`。每项仅累计非增量响应首次提供的值，重复回调不重复计数。
 
 ### Tool 类

@@ -83,6 +83,8 @@ VeADK's span attribute naming and value conventions follow the [OpenTelemetry](h
 
 With content capture enabled, input and output distinguish ordinary text (`text`) from reasoning (`reasoning`). File references (`uri`) omit user credentials, query parameters and fragments. Inline attachments (`blob`) record only the available MIME type, modality and byte count. A remote link supplied with an attachment can serve as a file reference.
 
+To preserve existing `gen_ai.prompt.<index>` values, newly captured `file_data` references follow the previously indexed parts. Use the `parts` fields in message events to recover the original order of attachments and text.
+
 The root span aggregates `gen_ai.usage.input_tokens`, `gen_ai.usage.output_tokens` and `gen_ai.usage.total_tokens` across model calls. For each field, only the first value reported by a non-partial response in each model call counts. Repeated callbacks do not add it again.
 
 ### Tool

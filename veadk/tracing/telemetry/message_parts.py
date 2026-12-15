@@ -32,7 +32,7 @@ def _reference(uri: str) -> str | None:
     return parsed._replace(netloc=host, query="", fragment="").geturl() or None
 
 
-def _media_part(data: types.FileData | types.Blob) -> dict[str, Any]:
+def media_part(data: types.FileData | types.Blob) -> dict[str, Any]:
     mime_type = getattr(data, "mime_type", None) or ""
     media_type = mime_type.partition("/")[0].lower()
     modality = (
@@ -73,7 +73,7 @@ def content_part(part: types.Part | str) -> dict[str, Any] | None:
         kind = "reasoning" if getattr(part, "thought", False) else "text"
         return {"type": kind, "content": text}
     data = getattr(part, "file_data", None) or getattr(part, "inline_data", None)
-    return _media_part(data) if data is not None else None
+    return media_part(data) if data is not None else None
 
 
 def event_fields(prefix: str, part: dict[str, Any]) -> dict[str, Any]:

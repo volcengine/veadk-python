@@ -85,91 +85,109 @@ def _upload_tool_call_metrics(
     )
 
 
-def _agent_parts(content: types.Content) -> list[dict]:
-    """Preserve tool calls alongside media without dumping inline file data."""
-    parts = []
-    for part in content.parts or []:
-        if value := content_part(part):
-            parts.append(value)
-        elif part.function_call:
-            call = part.function_call
-            parts.append(
-                {
-                    "type": "tool_call",
-                    "id": call.id,
-                    "name": call.name,
-                    "arguments": call.args,
-                }
-            )
-        elif part.function_response:
-            response = part.function_response
-            parts.append(
-                {
-                    "type": "tool_call_response",
-                    "id": response.id,
-                    "name": response.name,
-                    "response": response.response,
-                }
-            )
-    return parts
+def _agent_content(content: types.Content) -> dict:
+    """Retain ADK fields for mixed messages while replacing media with safe metadata."""
+    if not any(
+        part.inline_data or getattr(part, "file_data", None)
+        for part in content.parts or []
+    ):
+        return content.model_dump(exclude_none=True)
+
+    return {
+        "role": content.role,
+        "parts": [
+            content_part(part)
+            or part.model_dump(exclude_none=True, exclude={"thought_signature"})
+            for part in content.parts or []
+        ],
+    }
 
 
 def _set_agent_input_attribute(
     span: Span, invocation_context: InvocationContext
 ) -> None:
-    """Record user input once, retaining the original shape for plain text."""
-    if not should_trace_content() or any(
-        event.name == "gen_ai.user.message" for event in span.events
-    ):
-        return
-    content = invocation_context.user_content
-    if not content or not content.parts:
+    """Set agent input attributes and events on the given span.
+
+    This function captures the original user input and adds it as span attributes
+    and events in OpenTelemetry format. It handles both text and image content
+    while avoiding duplicate entries for the same input.
+
+    Args:
+        span: The OpenTelemetry span to annotate with input data
+        invocation_context: Context containing user input and session information
+
+    Note:
+        - Only sets input once per span to avoid duplication
+        - Supports multimodal content (text and images)
+        - Follows gen_ai attribute conventions
+    """
+    if not should_trace_content():
         return
 
-    parts = _agent_parts(content)
-    payload = (
-        {"role": content.role, "parts": parts}
-        if any(part["type"] in {"uri", "blob", "reasoning"} for part in parts)
-        else content.model_dump(exclude_none=True)
-    )
-    span.set_attribute("gen_ai.input", safe_json_serialize(payload))
-    span.add_event(
-        "gen_ai.user.message",
-        {
-            "agent_name": invocation_context.agent.name,
-            "app_name": invocation_context.session.app_name,
-            "user_id": invocation_context.user_id,
-            "session_id": invocation_context.session.id,
-        },
-    )
-    for index, part in enumerate(parts):
-        if part["type"] in {"text", "reasoning", "uri", "blob"}:
-            span.add_event(
-                "gen_ai.user.message",
-                {f"parts.{index}.{key}": value for key, value in part.items()},
-            )
+    event_names = [event.name for event in span.events]
+    if "gen_ai.user.message" in event_names:
+        return
+
+    user_content = invocation_context.user_content
+    if user_content and user_content.parts:
+        span.add_event(
+            "gen_ai.user.message",
+            {
+                "agent_name": invocation_context.agent.name,
+                "app_name": invocation_context.session.app_name,
+                "user_id": invocation_context.user_id,
+                "session_id": invocation_context.session.id,
+            },
+        )
+
+        # Keep the legacy ADK envelope and avoid serializing raw attachments.
+        payload = _agent_content(user_content)
+        span.set_attribute("gen_ai.input", safe_json_serialize(payload))
+        for idx, part in enumerate(user_content.parts):
+            if value := content_part(part):
+                span.add_event(
+                    "gen_ai.user.message",
+                    {f"parts.{idx}.{key}": item for key, item in value.items()},
+                )
 
 
 def _set_agent_output_attribute(span: Span, llm_response: LlmResponse) -> None:
-    """Keep typed content in both the agent output and its choice events."""
+    """Set agent output attributes and events on the given span.
+
+    Captures the LLM response content and adds it as span attributes and events
+    in OpenTelemetry format for tracing and observability purposes.
+
+    Args:
+        span: The OpenTelemetry span to annotate with output data
+        llm_response: The language model response containing generated content
+
+    Note:
+        - Follows gen_ai attribute conventions
+        - Handles multipart responses with proper indexing
+    """
     if not should_trace_content():
         return
+
     content = llm_response.content
-    if not content or not content.parts:
-        return
-    parts = _agent_parts(content)
-    output = (
-        {"messages": [{"role": content.role, "parts": parts}]}
-        if any(part["type"] in {"uri", "blob"} for part in parts)
-        or all(part.text for part in content.parts)
-        else content.model_dump(exclude_none=True)
-    )
-    span.set_attribute("gen_ai.output", safe_json_serialize(output))
-    for index, part in enumerate(parts):
-        if part["type"] in {"text", "reasoning", "uri", "blob"}:
-            span.add_event(
-                "gen_ai.choice", event_fields(f"message.parts.{index}", part)
-            )
+    if content and content.parts:
+        output_parts = [content_part(part) for part in content.parts]
+        output = (
+            {"messages": [{"role": content.role, "parts": output_parts}]}
+            if all(part.text for part in content.parts)
+            else _agent_content(content)
+        )
+
+        # set gen_ai.output attribute required by APMPlus
+        span.set_attribute(
+            "gen_ai.output",
+            safe_json_serialize(output),
+        )
+
+        for idx, value in enumerate(output_parts):
+            if value:
+                span.add_event(
+                    "gen_ai.choice", event_fields(f"message.parts.{idx}", value)
+                )
 
 
 def _accumulate_invocation_usage(

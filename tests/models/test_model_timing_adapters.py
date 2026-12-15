@@ -185,7 +185,18 @@ async def test_litellm_request_failure_does_not_leak_span(monkeypatch, spans):
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize(
-    "mode", ["text", "tool_call", "empty", "close", "error", "non_streaming"]
+    "mode",
+    [
+        "text",
+        "tool_call",
+        "empty",
+        "close",
+        "error",
+        "non_streaming",
+        "response.failed",
+        "response.incomplete",
+        "stream_error",
+    ],
 )
 async def test_ark_raw_events_and_terminal_paths(monkeypatch, spans, mode):
     tracer, exporter = spans
@@ -212,6 +223,8 @@ async def test_ark_raw_events_and_terminal_paths(monkeypatch, spans, mode):
                 content_index=0,
                 delta="hello",
             )
+            if mode in {"response.failed", "response.incomplete", "stream_error"}:
+                yield NS(type="error" if mode == "stream_error" else mode)
         finally:
             closed.append(True)
 

@@ -306,15 +306,15 @@ def test_multimodal_parts_and_system_instructions_respect_content_policy(
             assert "gen_ai.input" not in root.attributes
             assert "gen_ai.output" not in root.attributes
             assert "gen_ai.system_instructions" not in span.attributes
-            assert "gen_ai.prompt.1.uri" not in span.attributes
+            assert "gen_ai.prompt.2.uri" not in span.attributes
             assert "gen_ai.completion.2.uri" not in span.attributes
             return
         assert json.loads(span.attributes["gen_ai.system_instructions"]) == [
             {"type": "text", "content": "guide"},
             {"type": "text", "content": "rules"},
         ]
-        assert span.attributes["gen_ai.prompt.1.uri"] == "tos://bucket/report.pdf"
-        assert span.attributes["gen_ai.prompt.2.modality"] == "audio"
+        assert span.attributes["gen_ai.prompt.1.modality"] == "audio"
+        assert span.attributes["gen_ai.prompt.2.uri"] == "tos://bucket/report.pdf"
         assert span.attributes["gen_ai.completion.0.type"] == "reasoning"
         assert span.attributes["gen_ai.completion.2.mime_type"] == "video/mp4"
         events = {event.name: event.attributes for event in span.events}
@@ -328,7 +328,7 @@ def test_multimodal_parts_and_system_instructions_respect_content_policy(
             json.loads(root.attributes["gen_ai.input"])["parts"][2]["mime_type"]
             == "audio/wav"
         )
-        parts = json.loads(root.attributes["gen_ai.output"])["messages"][0]["parts"]
+        parts = json.loads(root.attributes["gen_ai.output"])["parts"]
         assert [part["type"] for part in parts] == ["reasoning", "text", "uri", "blob"]
         for traced in (root, span):
             payload = traced.to_json()
@@ -387,18 +387,84 @@ def test_media_references_omit_embedded_data_and_private_url_components():
             _FakeInvocationContext(), "event", _FakeLlmRequest(), response
         )
         telemetry._set_agent_output_attribute(root, response)
-        parts = json.loads(root.attributes["gen_ai.output"])["messages"][0]["parts"]
+        parts = json.loads(root.attributes["gen_ai.output"])["parts"]
         assert parts[0]["uri"] == "https://example.org/path"
         assert "uri" not in parts[1]
         assert parts[2]["uri"] == "https://example.org/chart.png"
         assert "uri" not in parts[3]
-        assert parts[4]["name"] == "lookup"
+        assert parts[4]["function_call"]["name"] == "lookup"
         assert span.attributes["gen_ai.completion.2.uri"] == parts[2]["uri"]
         for traced in (root, span):
             payload = traced.to_json()
             assert "private-query" not in payload
             assert "private-fragment" not in payload
             assert "QUJD" not in payload
+
+
+def test_file_first_preserves_legacy_prompt_indexes_and_event_order():
+    request = _FakeLlmRequest()
+    request.contents = [
+        types.UserContent(
+            parts=[
+                types.Part.from_uri(
+                    file_uri="gs://bucket/doc.pdf", mime_type="application/pdf"
+                ),
+                types.Part(text="question"),
+            ]
+        ),
+        types.ModelContent(parts=[types.Part(text="previous answer")]),
+    ]
+    with _start_test_span("call_llm") as span:
+        telemetry.trace_call_llm(
+            _FakeInvocationContext(), "event", request, _FakeLlmResponse()
+        )
+        assert span.attributes["gen_ai.prompt.0.content"] == "question"
+        assert span.attributes["gen_ai.prompt.1.content"] == "previous answer"
+        assert span.attributes["gen_ai.prompt.2.uri"] == "gs://bucket/doc.pdf"
+        assert span.attributes["gen_ai.prompt.2.role"] == "user"
+        user = next(e for e in span.events if e.name == "gen_ai.user.message")
+        assert user.attributes["parts.0.uri"] == "gs://bucket/doc.pdf"
+        assert user.attributes["parts.1.text"] == "question"
+
+
+def test_single_text_history_keeps_indexed_assistant_event():
+    request = _FakeLlmRequest()
+    request.contents = [types.ModelContent(parts=[types.Part(text="previous answer")])]
+    with _start_test_span("call_llm") as span:
+        telemetry.trace_call_llm(
+            _FakeInvocationContext(), "event", request, _FakeLlmResponse()
+        )
+        history = next(e for e in span.events if e.name == "gen_ai.assistant.message")
+        assert history.attributes == {
+            "role": "model",
+            "parts.0.type": "text",
+            "parts.0.text": "previous answer",
+        }
+
+
+def test_agent_keeps_code_execution_result_alongside_media():
+    content = types.Content(
+        role="model",
+        parts=[
+            types.Part(
+                code_execution_result=types.CodeExecutionResult(
+                    outcome="OUTCOME_OK", output="42"
+                )
+            ),
+            types.Part.from_bytes(data=b"private-media", mime_type="image/png"),
+        ],
+    )
+    context = _FakeInvocationContext()
+    context.user_content = types.Content(role="user", parts=content.parts)
+    with _start_test_span("invocation") as root:
+        telemetry._set_agent_input_attribute(root, context)
+        telemetry._set_agent_output_attribute(root, LlmResponse(content=content))
+        for key in ("gen_ai.input", "gen_ai.output"):
+            parts = json.loads(root.attributes[key])["parts"]
+            assert parts[0]["code_execution_result"]["output"] == "42"
+            assert parts[1]["byte_size"] == len(b"private-media")
+            assert "inline_data" not in root.attributes[key]
+            assert "private-media" not in root.attributes[key]
 
 
 def test_single_thought_is_not_a_plain_answer():

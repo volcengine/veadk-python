@@ -250,6 +250,8 @@ class ModelTiming:
                 self.disable_tpot()
             if event_type in {"response.incomplete", "response.failed", "error"}:
                 self.disable_tpot()
+                # Ark can finish the iterator normally after a terminal error.
+                self._owner = None
             if event_type == "response.completed":
                 response = response_field(event, "response")
                 tokens = (
