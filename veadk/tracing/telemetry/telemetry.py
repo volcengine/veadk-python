@@ -288,8 +288,10 @@ def set_common_attributes_on_model_span(
         for attr_name, attr_extractor in common_attributes.items():
             value = attr_extractor(**kwargs)
             current_span.set_attribute(attr_name, value)
-    except Exception as e:
-        logger.error(f"Failed to set common attributes for spans: {e}")
+    except Exception as exc:
+        safe_warning(
+            logger, "Failed to record common model attributes (%s)", type(exc).__name__
+        )
 
 
 def set_common_attributes_on_tool_span(current_span: _Span) -> None:
@@ -404,6 +406,27 @@ def trace_call_llm(
         llm_response: The response object received from the language model
         span: The owning call_llm span supplied by newer ADK releases
     """
+    # ADK can call this hook while unwinding an interrupted stream.
+    try:
+        _record_llm_span(invocation_context, event_id, llm_request, llm_response, span)
+    except Exception as exc:
+        safe_warning(logger, "Failed to record LLM span (%s)", type(exc).__name__)
+
+    try:
+        _upload_call_llm_metrics(
+            invocation_context, event_id, llm_request, llm_response
+        )
+    except Exception as exc:
+        safe_warning(logger, "Failed to record LLM metrics (%s)", type(exc).__name__)
+
+
+def _record_llm_span(
+    invocation_context: InvocationContext,
+    event_id: str,
+    llm_request: LlmRequest,
+    llm_response: LlmResponse,
+    span: Span | None,
+) -> None:
     # Newer ADK releases pass the owning ``call_llm`` span explicitly because
     # the current span is the nested model-instrumentation span at this point.
     # Older ADK releases only pass the original four arguments.
@@ -453,16 +476,21 @@ def trace_call_llm(
         ):
             continue
 
-        response: ExtractorResponse = attr_extractor(params)
-        ExtractorResponse.update_span(span, attr_name, response)
+        try:
+            response: ExtractorResponse = attr_extractor(params)
+            ExtractorResponse.update_span(span, attr_name, response)
 
-        # ADK invokes this hook once for every streamed response chunk. Request
-        # events belong to the call_llm span, so emit them only on the first
-        # chunk while continuing to record response choices for every chunk.
-        if attr_name == "gen_ai.messages":
-            setattr(span, _LLM_REQUEST_EVENTS_RECORDED_ATTR, True)
-
-    _upload_call_llm_metrics(invocation_context, event_id, llm_request, llm_response)
+            # A later chunk may retry a failed request event. Mark it only
+            # after a successful write so subsequent chunks skip duplicates.
+            if attr_name == "gen_ai.messages":
+                setattr(span, _LLM_REQUEST_EVENTS_RECORDED_ATTR, True)
+        except Exception as exc:
+            safe_warning(
+                logger,
+                "Failed to record LLM span attribute %s (%s)",
+                attr_name,
+                type(exc).__name__,
+            )
 
 
 # Do not modify this function

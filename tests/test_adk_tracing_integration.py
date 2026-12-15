@@ -18,6 +18,7 @@ import asyncio
 import json
 from pathlib import Path
 from types import SimpleNamespace
+from unittest.mock import Mock
 
 import pytest
 from google.adk.agents.run_config import RunConfig, StreamingMode
@@ -192,6 +193,95 @@ async def test_tool_telemetry_preserves_tool_outcome(
             assert tool_span.attributes["gen_ai.tool.name"] == "echo"
             assert "gen_ai.tool.input" in tool_span.attributes
             assert "gen_ai.tool.output" in tool_span.attributes
+    finally:
+        await runner.close()
+
+
+@pytest.mark.asyncio
+async def test_tool_telemetry_preserves_cancellation(tracing, monkeypatch):
+    tracer, _ = tracing
+    entered = asyncio.Event()
+
+    async def echo() -> str:
+        entered.set()
+        await asyncio.Event().wait()
+        return "unreachable"
+
+    fail = Mock(side_effect=ValueError("metrics failed"))
+    monkeypatch.setattr(
+        telemetry.portal_metrics.portal_metric_recorder, "record_tool_call", fail
+    )
+    runner = _runner(_ToolModel(model="local"), tracer, [echo])
+    task = asyncio.create_task(_run(runner, "cancel-tool"))
+    try:
+        await asyncio.wait_for(entered.wait(), timeout=10)
+        task.cancel()
+        with pytest.raises(asyncio.CancelledError):
+            await task
+        fail.assert_called_once()
+    finally:
+        task.cancel()
+        await asyncio.gather(task, return_exceptions=True)
+        await runner.close()
+
+
+class _TextModel(BaseLlm):
+    interrupt: bool = False
+
+    async def generate_content_async(self, llm_request, stream=False):
+        if stream:
+            yield LlmResponse(
+                content=types.ModelContent(parts=[types.Part(text="working")]),
+                partial=True,
+            )
+            if self.interrupt:
+                raise RuntimeError("model interrupted")
+        yield LlmResponse(content=types.ModelContent(parts=[types.Part(text="done")]))
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("stream", [False, True])
+@pytest.mark.parametrize("stage", ["setup", "attribute", "metrics"])
+async def test_llm_telemetry_preserves_responses(tracing, monkeypatch, stream, stage):
+    tracer, exported = tracing
+    fail = Mock(side_effect=ValueError("telemetry failed"))
+    if stage == "setup":
+        monkeypatch.setattr(telemetry, "get_attributes", fail)
+    elif stage == "attribute":
+        monkeypatch.setitem(telemetry.ATTRIBUTES["llm"], "gen_ai.operation.name", fail)
+    metrics = fail if stage == "metrics" else Mock()
+    monkeypatch.setattr(
+        telemetry.portal_metrics.portal_metric_recorder, "record_call_llm", metrics
+    )
+
+    runner = _runner(_TextModel(model="local"), tracer)
+    try:
+        events = await _run(runner, "model-result", stream)
+    finally:
+        await runner.close()
+
+    texts = [p.text for e in events if e.content for p in e.content.parts if p.text]
+    assert texts == (["working", "done"] if stream else ["done"])
+    assert fail.called
+    assert metrics.called
+    (span,) = [s for s in exported.get_finished_spans() if s.name == "call_llm"]
+    assert span.status.is_ok
+    if stage != "setup":
+        assert span.attributes["gen_ai.span.kind"] == "llm"
+
+
+@pytest.mark.asyncio
+async def test_llm_telemetry_preserves_interrupted_stream_error(tracing, monkeypatch):
+    tracer, _ = tracing
+    fail = Mock(side_effect=ValueError("metrics failed"))
+    monkeypatch.setattr(
+        telemetry.portal_metrics.portal_metric_recorder, "record_call_llm", fail
+    )
+    runner = _runner(_TextModel(model="local", interrupt=True), tracer)
+    try:
+        with pytest.raises(RuntimeError, match="model interrupted"):
+            await _run(runner, "model-interrupted", stream=True)
+        assert fail.called
     finally:
         await runner.close()
 
