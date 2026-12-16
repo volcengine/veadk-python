@@ -489,18 +489,12 @@ def _record_llm_span(
         event_id=event_id,
         llm_request=llm_request,
         llm_response=llm_response,
+        span_attributes=getattr(span, "attributes", None),
     )
 
     for attr_name, attr_extractor in llm_attributes_mapping.items():
         if attr_name == "gen_ai.messages" and getattr(
             span, _LLM_REQUEST_EVENTS_RECORDED_ATTR, False
-        ):
-            continue
-        # A later chunk may omit the model version reported by an earlier one.
-        if (
-            attr_name == "gen_ai.response.model"
-            and not getattr(llm_response, "model_version", None)
-            and attr_name in (getattr(span, "attributes", None) or {})
         ):
             continue
 

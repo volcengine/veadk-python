@@ -165,6 +165,7 @@ def test_trace_call_llm_records_content_by_default(monkeypatch):
         assert span.attributes["gen_ai.request.model"] == "test-model"
         assert span.attributes["gen_ai.prompt.0.content"] == "user secret"
         assert span.attributes["gen_ai.completion.0.content"] == "assistant secret"
+        assert "gen_ai.completion.0.type" not in span.attributes
         assert "gen_ai.system.message" in _event_names(span)
         assert "gen_ai.user.message" in _event_names(span)
         assert "gen_ai.choice" in _event_names(span)
@@ -368,6 +369,24 @@ def test_finish_reason_accepts_enum_with_string_value():
             _FakeInvocationContext(), "event", _FakeLlmRequest(), response
         )
         assert span.attributes["gen_ai.response.finish_reasons"] == ("stop",)
+
+
+@pytest.mark.parametrize("partial", [True, False])
+def test_answer_replacing_a_thought_does_not_inherit_its_type(partial):
+    context, request = _FakeInvocationContext(), _FakeLlmRequest()
+    thought = LlmResponse(
+        content=types.ModelContent(parts=[types.Part(text="plan", thought=True)]),
+        partial=True,
+    )
+    answer = LlmResponse(
+        content=types.ModelContent(parts=[types.Part(text="42")]), partial=partial
+    )
+    with _start_test_span("call_llm") as span:
+        telemetry.trace_call_llm(context, "event", request, thought, span)
+        assert span.attributes["gen_ai.completion.0.type"] == "reasoning"
+        telemetry.trace_call_llm(context, "event", request, answer, span)
+        assert span.attributes["gen_ai.completion.0.content"] == "42"
+        assert span.attributes["gen_ai.completion.0.type"] == "text"
 
 
 def test_single_thought_is_not_a_plain_answer():

@@ -55,6 +55,9 @@ def llm_gen_ai_request_type(params: LLMAttributesParams) -> ExtractorResponse:
 def llm_gen_ai_response_model(params: LLMAttributesParams) -> ExtractorResponse:
     """Prefer the model that served the request over the requested alias."""
     model = getattr(params.llm_response, "model_version", None)
+    # Do not replace an earlier chunk's model with the requested alias.
+    if not model and "gen_ai.response.model" in (params.span_attributes or {}):
+        return ExtractorResponse(content=None)
     return ExtractorResponse(content=model or params.llm_request.model or None)
 
 
@@ -317,8 +320,12 @@ def llm_gen_ai_completion(params: LLMAttributesParams) -> ExtractorResponse:
             if part.text:
                 message[f"gen_ai.completion.{idx}.role"] = content.role
                 message[f"gen_ai.completion.{idx}.content"] = part.text
+                type_key = f"gen_ai.completion.{idx}.type"
                 if getattr(part, "thought", False):
-                    message[f"gen_ai.completion.{idx}.type"] = "reasoning"
+                    message[type_key] = "reasoning"
+                elif (params.span_attributes or {}).get(type_key) == "reasoning":
+                    # Chunks reuse part indices. Leave ordinary answers untagged.
+                    message[type_key] = "text"
             elif part.function_call:
                 message[f"gen_ai.completion.{idx}.role"] = content.role
                 message[f"gen_ai.completion.{idx}.tool_calls.0.id"] = (

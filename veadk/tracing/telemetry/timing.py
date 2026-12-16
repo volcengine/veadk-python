@@ -151,7 +151,7 @@ def current_model_span() -> Span | None:
     current = trace.get_current_span()
     name = getattr(current, "name", None)
     if isinstance(name, str) and (
-        name == "call_llm" or name.startswith("generate_content")
+        name in ("call_llm", "generate_content") or name.startswith("generate_content ")
     ):
         return current
     return None

@@ -40,7 +40,9 @@ def spans(monkeypatch):
     provider.shutdown()
 
 
-@pytest.mark.parametrize("owner_name", ["call_llm", "generate_content openai/test"])
+@pytest.mark.parametrize(
+    "owner_name", ["call_llm", "generate_content", "generate_content openai/test"]
+)
 @pytest.mark.parametrize("kind", ["text", "reasoning", "tool_call"])
 def test_first_output_is_latched_without_usage(
     monkeypatch: pytest.MonkeyPatch, spans: tuple, kind: str, owner_name: str
@@ -151,13 +153,15 @@ def test_retry_attempts_have_independent_timestamps(spans: tuple) -> None:
 
 
 @pytest.mark.parametrize("streaming", [True, False])
+@pytest.mark.parametrize("parent_name", ["runner_request", "generate_content_cache"])
 def test_model_timing_does_not_mutate_unrelated_parent(
-    spans: tuple, streaming: bool
+    spans: tuple, streaming: bool, parent_name: str
 ) -> None:
     tracer, _ = spans
-    with tracer.start_as_current_span("runner_request") as owner:
+    with tracer.start_as_current_span(parent_name) as owner:
         with timing.ModelTiming(streaming=streaming, model="test") as call:
             call.observe("text")
+            assert call.span.attributes["gen_ai.span.kind"] == "llm"
         assert not owner.attributes
         assert not owner.events
 

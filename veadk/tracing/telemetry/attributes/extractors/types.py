@@ -22,6 +22,7 @@ from google.adk.models.llm_response import LlmResponse
 from google.adk.tools import BaseTool
 from opentelemetry.sdk.trace import _Span
 from opentelemetry.trace.span import Span
+from opentelemetry.util.types import Attributes
 
 
 def _remove_none_attributes(attributes: dict[str, Any]) -> dict[str, Any]:
@@ -149,12 +150,14 @@ class LLMAttributesParams:
             content, and configuration settings sent to the language model
         llm_response: Response object containing generated content, usage metadata,
             token counts, timing information, and any error details
+        span_attributes: Read-only access to attributes from earlier chunks.
     """
 
     invocation_context: InvocationContext
     event_id: str
     llm_request: LlmRequest
     llm_response: LlmResponse
+    span_attributes: Attributes = None
 
 
 @dataclass
