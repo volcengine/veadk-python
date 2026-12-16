@@ -12,7 +12,6 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
-
 import json
 
 from google.adk.agents.run_config import StreamingMode
@@ -20,7 +19,6 @@ from veadk.tracing.telemetry.attributes.extractors.types import (
     ExtractorResponse,
     LLMAttributesParams,
 )
-from veadk.tracing.telemetry.message_parts import content_part, event_fields, media_part
 from veadk.utils.misc import safe_json_serialize
 
 
@@ -112,6 +110,7 @@ def llm_gen_ai_request_top_p(params: LLMAttributesParams) -> ExtractorResponse:
 def _response_finish_reason(params: LLMAttributesParams) -> str | None:
     """Normalize ADK's string enum and ignore its unspecified default."""
     reason = getattr(params.llm_response, "finish_reason", None)
+    reason = getattr(reason, "value", reason)
     if not isinstance(reason, str):
         return None
     reason = reason.strip().lower()
@@ -224,20 +223,6 @@ def llm_gen_ai_usage_cache_read_input_tokens(
     return ExtractorResponse(content=None)
 
 
-def _system_parts(params: LLMAttributesParams) -> list[dict]:
-    instruction = getattr(params.llm_request.config, "system_instruction", None)
-    parts = getattr(instruction, "parts", instruction)
-    if not isinstance(parts, (tuple, list)):
-        parts = [parts]
-    return [value for part in parts if (value := content_part(part))]
-
-
-def llm_gen_ai_system_instructions(params: LLMAttributesParams) -> ExtractorResponse:
-    """Keep system instructions separate from indexed user prompts."""
-    parts = _system_parts(params)
-    return ExtractorResponse(content=safe_json_serialize(parts) if parts else None)
-
-
 def llm_gen_ai_prompt(params: LLMAttributesParams) -> ExtractorResponse:
     """Extract structured prompt data for span attributes.
 
@@ -254,7 +239,6 @@ def llm_gen_ai_prompt(params: LLMAttributesParams) -> ExtractorResponse:
     # a part is a message
     messages: list[dict] = []
     idx = 0
-    files = []
 
     for content in params.llm_request.contents or []:
         if content.parts:
@@ -292,24 +276,21 @@ def llm_gen_ai_prompt(params: LLMAttributesParams) -> ExtractorResponse:
                         if part.function_call.args
                         else json.dumps({})
                     )
+                # image
                 if part.inline_data:
-                    message[f"gen_ai.prompt.{idx}.role"] = content.role
-                    message.update(
-                        event_fields(
-                            f"gen_ai.prompt.{idx}", media_part(part.inline_data)
-                        )
+                    message[f"gen_ai.prompt.{idx}.type"] = "image_url"
+                    message[f"gen_ai.prompt.{idx}.image_url.name"] = (
+                        part.inline_data.display_name.split("/")[-1]
+                        if part.inline_data.display_name
+                        else "<unknown_image_name>"
                     )
-                elif file_data := getattr(part, "file_data", None):
-                    files.append({"role": content.role, **media_part(file_data)})
+                    message[f"gen_ai.prompt.{idx}.image_url.url"] = (
+                        part.inline_data.display_name
+                    )
 
                 if message:
                     messages.append(message)
                     idx += 1
-
-    # File references used to be skipped. Preserve all existing indexes for
-    # evaluators and keep the original part order in the message events.
-    for media in files:
-        messages.append(event_fields(f"gen_ai.prompt.{len(messages)}", media))
 
     return ExtractorResponse(content=messages)
 
@@ -357,10 +338,6 @@ def llm_gen_ai_completion(params: LLMAttributesParams) -> ExtractorResponse:
                     else json.dumps({})
                 )
 
-            elif media := content_part(part):
-                message[f"gen_ai.completion.{idx}.role"] = content.role
-                message.update(event_fields(f"gen_ai.completion.{idx}", media))
-
             if message:
                 messages.append(message)
     return ExtractorResponse(content=messages)
@@ -381,15 +358,11 @@ def llm_gen_ai_messages(params: LLMAttributesParams) -> ExtractorResponse:
     """
     events = []
 
-    system_parts = _system_parts(params)
-    if system_parts:
-        system = {"role": "system"}
-        if all(part["type"] == "text" for part in system_parts):
-            system["content"] = "\n".join(part["content"] for part in system_parts)
-        else:
-            for index, value in enumerate(system_parts):
-                system.update(event_fields(f"parts.{index}", value))
-        events.append({"gen_ai.system.message": system})
+    instruction = getattr(params.llm_request.config, "system_instruction", None)
+    if instruction:
+        events.append(
+            {"gen_ai.system.message": {"role": "system", "content": str(instruction)}}
+        )
 
     # user, tool, and assistant message
     if params.llm_request and params.llm_request.contents:
@@ -415,13 +388,59 @@ def llm_gen_ai_messages(params: LLMAttributesParams) -> ExtractorResponse:
                                     }
                                 }
                             )
-                        elif value := content_part(part):
-                            if len(content.parts) == 1 and value["type"] == "text":
-                                user_event["gen_ai.user.message"]["content"] = part.text
-                            else:
-                                user_event["gen_ai.user.message"].update(
-                                    event_fields(f"parts.{idx}", value)
-                                )
+                        else:
+                            if part.text:
+                                if len(content.parts) == 1:
+                                    user_event["gen_ai.user.message"].update(
+                                        {"content": part.text}
+                                    )
+                                else:
+                                    user_event["gen_ai.user.message"].update(
+                                        {
+                                            f"parts.{idx}.type": "text",
+                                            f"parts.{idx}.text": part.text,
+                                        },
+                                    )
+                            if part.inline_data:
+                                if len(content.parts) == 1:
+                                    part = content.parts[0]
+                                    user_event["gen_ai.user.message"].update(
+                                        {
+                                            "parts.0.type": "image_url",
+                                            "parts.0.image_url.name": (
+                                                part.inline_data.display_name.split(
+                                                    "/"
+                                                )[-1]
+                                                if part.inline_data
+                                                and part.inline_data.display_name
+                                                else "<unknown_image_name>"
+                                            ),
+                                            "parts.0.image_url.url": (
+                                                part.inline_data.display_name
+                                                if part.inline_data
+                                                and part.inline_data.display_name
+                                                else "<unknown_image_url>"
+                                            ),
+                                        }
+                                    )
+                                else:
+                                    user_event["gen_ai.user.message"].update(
+                                        {
+                                            f"parts.{idx}.type": "image_url",
+                                            f"parts.{idx}.image_url.name": (
+                                                part.inline_data.display_name.split(
+                                                    "/"
+                                                )[-1]
+                                                if part.inline_data.display_name
+                                                else "<unknown_image_name>"
+                                            ),
+                                            f"parts.{idx}.image_url.url": (
+                                                part.inline_data.display_name
+                                                if part.inline_data.display_name
+                                                else "<unknown_image_url>"
+                                            ),
+                                        }
+                                    )
                     # in case of only function response
                     if len(user_event["gen_ai.user.message"].items()) > 1:
                         events.append(user_event)
@@ -429,9 +448,14 @@ def llm_gen_ai_messages(params: LLMAttributesParams) -> ExtractorResponse:
                     event = {}
                     event["gen_ai.assistant.message"] = {"role": content.role}
                     for idx, part in enumerate(content.parts):
-                        if value := content_part(part):
+                        if part.text:
                             event["gen_ai.assistant.message"].update(
-                                event_fields(f"parts.{idx}", value)
+                                {
+                                    f"parts.{idx}.type": "reasoning"
+                                    if getattr(part, "thought", False)
+                                    else "text",
+                                    f"parts.{idx}.text": part.text,
+                                }
                             )
                         if part.function_call:
                             event["gen_ai.assistant.message"].update(
@@ -642,12 +666,10 @@ def llm_gen_ai_choice(params: LLMAttributesParams) -> ExtractorResponse:
     if content and content.parts:
         message = {"message.role": content.role}
 
-        if len(content.parts) == 1:
+        if len(content.parts) == 1 and not getattr(content.parts[0], "thought", False):
             part = content.parts[0]
-            if part.text and not getattr(part, "thought", False):
+            if part.text:
                 message["message.content"] = part.text
-            elif value := content_part(part):
-                message.update(event_fields("message.parts.0", value))
             elif part.function_call:
                 message["message.tool_calls.0.id"] = (
                     part.function_call.id
@@ -667,8 +689,12 @@ def llm_gen_ai_choice(params: LLMAttributesParams) -> ExtractorResponse:
                 )
         else:
             for idx, part in enumerate(content.parts):
-                if value := content_part(part):
-                    message.update(event_fields(f"message.parts.{idx}", value))
+                # parse content
+                if part.text:
+                    message[f"message.parts.{idx}.type"] = (
+                        "reasoning" if getattr(part, "thought", False) else "text"
+                    )
+                    message[f"message.parts.{idx}.text"] = part.text
 
                 # parse tool_calls
                 if part.function_call:
@@ -830,7 +856,6 @@ LLM_ATTRIBUTES = {
     "gen_ai.operation.name": llm_gen_ai_operation_name,
     "gen_ai.span.kind": llm_gen_ai_span_kind,  # apmplus required
     # -> 1.5. inputs
-    "gen_ai.system_instructions": llm_gen_ai_system_instructions,
     "gen_ai.prompt": llm_gen_ai_prompt,
     # -> 1.6. outputs
     "gen_ai.completion": llm_gen_ai_completion,

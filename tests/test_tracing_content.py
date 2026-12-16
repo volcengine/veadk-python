@@ -14,6 +14,7 @@
 
 import json
 from dataclasses import dataclass
+from enum import Enum
 
 import pytest
 from google.adk.models.llm_response import LlmResponse
@@ -262,79 +263,50 @@ def test_missing_system_instruction_has_no_placeholder(config):
         assert span.attributes["gen_ai.prompt.0.content"] == "user secret"
 
 
-@pytest.mark.parametrize("capture", [True, False])
-def test_multimodal_parts_and_system_instructions_respect_content_policy(
-    monkeypatch, capture
-):
-    monkeypatch.setenv("OBSERVABILITY_OPENTELEMETRY_TRACE_CONTENT", str(capture))
+def test_system_event_and_inline_image_keep_existing_fields():
     request = _FakeLlmRequest()
-    request.config = types.GenerateContentConfig(
-        system_instruction=types.Content(
-            parts=[types.Part(text="guide"), types.Part(text="rules")]
-        )
-    )
-    content = types.Content(
-        role="user",
-        parts=[
-            types.Part(text="prompt"),
-            types.Part.from_uri(
-                file_uri="tos://bucket/report.pdf", mime_type="application/pdf"
-            ),
-            types.Part.from_bytes(data=b"audio-bytes", mime_type="audio/wav"),
-        ],
-    )
-    request.contents = [content]
-    context = _FakeInvocationContext()
-    context.user_content = content
-    response = LlmResponse(
-        content=types.Content(
-            role="model",
+    url = "https://example.org/chart.png"
+    request.contents = [
+        types.UserContent(
             parts=[
-                types.Part(text="thought", thought=True),
-                types.Part(text="answer"),
-                types.Part.from_uri(file_uri="file_id://movie", mime_type="video/mp4"),
-                types.Part.from_bytes(data=b"image-bytes", mime_type="image/png"),
-            ],
+                types.Part(
+                    inline_data=types.Blob(
+                        data=b"abc", mime_type="image/png", display_name=url
+                    )
+                )
+            ]
+        )
+    ]
+    with _start_test_span("call_llm") as span:
+        telemetry.trace_call_llm(
+            _FakeInvocationContext(), "event", request, _FakeLlmResponse()
+        )
+        events = {event.name: event.attributes for event in span.events}
+        assert events["gen_ai.system.message"]["content"] == "system secret"
+        assert "gen_ai.system_instructions" not in span.attributes
+        assert events["gen_ai.user.message"]["parts.0.image_url.url"] == url
+        assert span.attributes["gen_ai.prompt.0.type"] == "image_url"
+        assert span.attributes["gen_ai.prompt.0.image_url.name"] == "chart.png"
+
+
+def test_reasoning_is_distinct_from_answers_and_tool_calls():
+    request = _FakeLlmRequest()
+    thought = types.Part(text="plan", thought=True)
+    request.contents = [types.ModelContent(parts=[thought, types.Part(text="answer")])]
+    response = LlmResponse(
+        content=types.ModelContent(
+            parts=[thought, types.Part.from_function_call(name="lookup", args={})]
         )
     )
-    with _start_test_span("invocation") as root, _start_test_span("call_llm") as span:
-        telemetry.trace_call_llm(context, "event", request, response)
-        telemetry._set_agent_input_attribute(root, context)
-        telemetry._set_agent_output_attribute(root, response)
-        if not capture:
-            assert not root.events and not span.events
-            assert "gen_ai.input" not in root.attributes
-            assert "gen_ai.output" not in root.attributes
-            assert "gen_ai.system_instructions" not in span.attributes
-            assert "gen_ai.prompt.2.uri" not in span.attributes
-            assert "gen_ai.completion.2.uri" not in span.attributes
-            return
-        assert json.loads(span.attributes["gen_ai.system_instructions"]) == [
-            {"type": "text", "content": "guide"},
-            {"type": "text", "content": "rules"},
-        ]
-        assert span.attributes["gen_ai.prompt.1.modality"] == "audio"
-        assert span.attributes["gen_ai.prompt.2.uri"] == "tos://bucket/report.pdf"
-        assert span.attributes["gen_ai.completion.0.type"] == "reasoning"
-        assert span.attributes["gen_ai.completion.2.mime_type"] == "video/mp4"
+    with _start_test_span("call_llm") as span:
+        telemetry.trace_call_llm(_FakeInvocationContext(), "event", request, response)
         events = {event.name: event.attributes for event in span.events}
-        assert events["gen_ai.user.message"]["parts.2.type"] == "blob"
-        choice = events["gen_ai.choice"]
-        assert choice["message.parts.0.type"] == "reasoning"
-        assert choice["message.parts.1.text"] == "answer"
-        assert choice["message.parts.2.uri"] == "file_id://movie"
-        assert choice["message.parts.3.byte_size"] == 11
-        assert (
-            json.loads(root.attributes["gen_ai.input"])["parts"][2]["mime_type"]
-            == "audio/wav"
-        )
-        parts = json.loads(root.attributes["gen_ai.output"])["parts"]
-        assert [part["type"] for part in parts] == ["reasoning", "text", "uri", "blob"]
-        for traced in (root, span):
-            payload = traced.to_json()
-            assert "audio-bytes" not in payload
-            assert "image-bytes" not in payload
-            assert "unknown_image" not in payload
+        assert span.attributes["gen_ai.prompt.0.type"] == "reasoning"
+        assert span.attributes["gen_ai.completion.0.type"] == "reasoning"
+        assert events["gen_ai.assistant.message"]["parts.0.type"] == "reasoning"
+        assert events["gen_ai.assistant.message"]["parts.1.type"] == "text"
+        assert events["gen_ai.choice"]["message.parts.0.type"] == "reasoning"
+        assert events["gen_ai.choice"]["message.tool_calls.0.function.name"] == "lookup"
 
 
 def test_trace_call_llm_records_request_events_once_per_span(monkeypatch):
@@ -354,117 +326,48 @@ def test_trace_call_llm_records_request_events_once_per_span(monkeypatch):
         assert _event_count(span, "gen_ai.choice") == 2
 
 
-def test_media_references_omit_embedded_data_and_private_url_components():
-    response = LlmResponse(
-        content=types.Content(
-            role="model",
-            parts=[
-                types.Part.from_uri(
-                    file_uri="https://example.org/path?private-query#private-fragment",
-                    mime_type="image/jpeg",
-                ),
-                types.Part.from_uri(
-                    file_uri="data:image/png;base64,QUJD", mime_type="image/png"
-                ),
-                types.Part(
-                    inline_data=types.Blob(
-                        data=b"abc",
-                        mime_type="image/png",
-                        display_name="https://example.org/chart.png?private-query",
-                    )
-                ),
-                types.Part(
-                    inline_data=types.Blob(
-                        data=b"abc", mime_type="audio/wav", display_name="recording.wav"
-                    )
-                ),
-                types.Part.from_function_call(name="lookup", args={"value": 1}),
-            ],
-        )
+def test_non_recording_parents_do_not_drop_model_attributes():
+    parent = telemetry.trace.INVALID_SPAN
+    ctx = context_api.set_value("invocation_span_instance", parent)
+    token = context_api.attach(
+        context_api.set_value("agent_run_span_instance", parent, ctx)
     )
-    with _start_test_span("invocation") as root, _start_test_span("call_llm") as span:
+    try:
+        with _start_test_span("call_llm") as span:
+            telemetry.trace_call_llm(
+                _FakeInvocationContext(), "event", _FakeLlmRequest(), _FakeLlmResponse()
+            )
+            assert span.attributes["gen_ai.session.id"] == "session"
+    finally:
+        context_api.detach(token)
+
+
+def test_invocation_usage_allows_zero_to_be_corrected_once():
+    with _start_test_span("invocation") as root, _start_test_span("call_llm") as model:
+        root.set_attribute("gen_ai.usage.total_tokens", True)
+        for count in (0, 5, 5):
+            usage = types.GenerateContentResponseUsageMetadata(
+                prompt_token_count=3, candidates_token_count=0, total_token_count=count
+            )
+            telemetry._accumulate_invocation_usage(
+                root, model, LlmResponse(usage_metadata=usage)
+            )
+        assert root.attributes["gen_ai.usage.input_tokens"] == 3
+        assert root.attributes["gen_ai.usage.output_tokens"] == 0
+        assert root.attributes["gen_ai.usage.total_tokens"] == 5
+
+
+def test_finish_reason_accepts_enum_with_string_value():
+    class Reason(Enum):
+        STOP = "STOP"
+
+    response = _FakeLlmResponse()
+    response.finish_reason = Reason.STOP
+    with _start_test_span("call_llm") as span:
         telemetry.trace_call_llm(
             _FakeInvocationContext(), "event", _FakeLlmRequest(), response
         )
-        telemetry._set_agent_output_attribute(root, response)
-        parts = json.loads(root.attributes["gen_ai.output"])["parts"]
-        assert parts[0]["uri"] == "https://example.org/path"
-        assert "uri" not in parts[1]
-        assert parts[2]["uri"] == "https://example.org/chart.png"
-        assert "uri" not in parts[3]
-        assert parts[4]["function_call"]["name"] == "lookup"
-        assert span.attributes["gen_ai.completion.2.uri"] == parts[2]["uri"]
-        for traced in (root, span):
-            payload = traced.to_json()
-            assert "private-query" not in payload
-            assert "private-fragment" not in payload
-            assert "QUJD" not in payload
-
-
-def test_file_first_preserves_legacy_prompt_indexes_and_event_order():
-    request = _FakeLlmRequest()
-    request.contents = [
-        types.UserContent(
-            parts=[
-                types.Part.from_uri(
-                    file_uri="gs://bucket/doc.pdf", mime_type="application/pdf"
-                ),
-                types.Part(text="question"),
-            ]
-        ),
-        types.ModelContent(parts=[types.Part(text="previous answer")]),
-    ]
-    with _start_test_span("call_llm") as span:
-        telemetry.trace_call_llm(
-            _FakeInvocationContext(), "event", request, _FakeLlmResponse()
-        )
-        assert span.attributes["gen_ai.prompt.0.content"] == "question"
-        assert span.attributes["gen_ai.prompt.1.content"] == "previous answer"
-        assert span.attributes["gen_ai.prompt.2.uri"] == "gs://bucket/doc.pdf"
-        assert span.attributes["gen_ai.prompt.2.role"] == "user"
-        user = next(e for e in span.events if e.name == "gen_ai.user.message")
-        assert user.attributes["parts.0.uri"] == "gs://bucket/doc.pdf"
-        assert user.attributes["parts.1.text"] == "question"
-
-
-def test_single_text_history_keeps_indexed_assistant_event():
-    request = _FakeLlmRequest()
-    request.contents = [types.ModelContent(parts=[types.Part(text="previous answer")])]
-    with _start_test_span("call_llm") as span:
-        telemetry.trace_call_llm(
-            _FakeInvocationContext(), "event", request, _FakeLlmResponse()
-        )
-        history = next(e for e in span.events if e.name == "gen_ai.assistant.message")
-        assert history.attributes == {
-            "role": "model",
-            "parts.0.type": "text",
-            "parts.0.text": "previous answer",
-        }
-
-
-def test_agent_keeps_code_execution_result_alongside_media():
-    content = types.Content(
-        role="model",
-        parts=[
-            types.Part(
-                code_execution_result=types.CodeExecutionResult(
-                    outcome="OUTCOME_OK", output="42"
-                )
-            ),
-            types.Part.from_bytes(data=b"private-media", mime_type="image/png"),
-        ],
-    )
-    context = _FakeInvocationContext()
-    context.user_content = types.Content(role="user", parts=content.parts)
-    with _start_test_span("invocation") as root:
-        telemetry._set_agent_input_attribute(root, context)
-        telemetry._set_agent_output_attribute(root, LlmResponse(content=content))
-        for key in ("gen_ai.input", "gen_ai.output"):
-            parts = json.loads(root.attributes[key])["parts"]
-            assert parts[0]["code_execution_result"]["output"] == "42"
-            assert parts[1]["byte_size"] == len(b"private-media")
-            assert "inline_data" not in root.attributes[key]
-            assert "private-media" not in root.attributes[key]
+        assert span.attributes["gen_ai.response.finish_reasons"] == ("stop",)
 
 
 def test_single_thought_is_not_a_plain_answer():
@@ -750,6 +653,7 @@ def test_agent_output_serializes_reasoning_for_apmplus():
     with _start_test_span("invocation") as span:
         telemetry._set_agent_output_attribute(span, response)
 
+        assert span.events[0].attributes["message.parts.0.type"] == "reasoning"
         assert json.loads(span.attributes["gen_ai.output"]) == {
             "messages": [
                 {

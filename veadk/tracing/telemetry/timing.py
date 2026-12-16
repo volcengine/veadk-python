@@ -146,6 +146,17 @@ def install_request_timing(app: Any) -> None:
     app.state._veadk_request_timing_installed = True
 
 
+def current_model_span() -> Span | None:
+    """Find the active ADK model span when the SDK attempt begins."""
+    current = trace.get_current_span()
+    name = getattr(current, "name", None)
+    if isinstance(name, str) and (
+        name == "call_llm" or name.startswith("generate_content")
+    ):
+        return current
+    return None
+
+
 class ModelTiming:
     """One SDK request, with its own native interval and first-output latch."""
 
@@ -164,8 +175,7 @@ class ModelTiming:
         self.start_time = time.time_ns()
         self._log_start_monotonic = time.monotonic()
         # Streams may be consumed in a different span from the SDK request.
-        parent = trace.get_current_span()
-        self._owner = parent if getattr(parent, "name", None) == "call_llm" else None
+        self._owner = current_model_span()
         self._timings: dict[str, float] = {}
         self.span = trace.get_tracer(__name__).start_span(
             "model_request",

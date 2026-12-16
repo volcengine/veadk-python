@@ -40,14 +40,15 @@ def spans(monkeypatch):
     provider.shutdown()
 
 
+@pytest.mark.parametrize("owner_name", ["call_llm", "generate_content openai/test"])
 @pytest.mark.parametrize("kind", ["text", "reasoning", "tool_call"])
 def test_first_output_is_latched_without_usage(
-    monkeypatch: pytest.MonkeyPatch, spans: tuple, kind: str
+    monkeypatch: pytest.MonkeyPatch, spans: tuple, kind: str, owner_name: str
 ) -> None:
     tracer, exporter = spans
     clock = iter([100, 200, 300])
     monkeypatch.setattr(timing.time, "time_ns", lambda: next(clock))
-    with tracer.start_as_current_span("call_llm") as owner:
+    with tracer.start_as_current_span(owner_name) as owner:
         with timing.ModelTiming(streaming=True, model="openai/test") as call:
             call.observe(None)
             call.observe(kind)
@@ -61,6 +62,7 @@ def test_first_output_is_latched_without_usage(
     assert attempt.parent.span_id == owner.context.span_id
     assert attempt.start_time == 100
     assert attempt.kind is SpanKind.CLIENT
+    assert "gen_ai.span.kind" not in attempt.attributes
     assert (
         attempt.attributes["gen_ai.chat_completions.streaming_time_to_first_token"]
         == 1e-7

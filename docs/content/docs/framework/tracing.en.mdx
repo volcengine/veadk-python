@@ -197,7 +197,7 @@ Each LiteLLM Chat or Ark Responses SDK request creates a `model_request` client 
 
 | Attribute | Type / meaning |
 | --- | --- |
-| `gen_ai.span.kind` | `call_llm` is marked as `llm`. Its `model_request` child retains only the native Client kind. Standalone SDK requests still use `llm`. |
+| `gen_ai.span.kind` | APMPlus marks `call_llm` as `llm`. Under `call_llm` or an ADK `generate_content` span, `model_request` retains only the native Client kind. Standalone SDK requests still use `llm`. |
 | `gen_ai.request.model` | Actual requested model. |
 | `gen_ai.request.stream` | Boolean actual SDK streaming mode, independent of HTTP SSE or Runner configuration. |
 | `gen_ai.chat_completions.streaming_time_to_first_token` | Floating-point seconds from SDK request start to its first generated delta. |
@@ -212,7 +212,7 @@ The instrumentation does not export custom `veadk.request.*` or `veadk.model.*` 
 
 ## Streaming TPOT
 
-A successful SDK stream adds floating-point seconds in `gen_ai.chat_completions.streaming_time_per_output_token` to `model_request`. On normal completion, the owning `call_llm` also receives the observed TTFT and TPOT. Failed or interrupted attempts retain timing only on their own spans. Each valid sample is recorded once per SDK request in the corresponding histogram (unit `s`), with dimensions `gen_ai.request.model` and `gen_ai.operation.name=chat`, independently of trace sampling.
+A successful SDK stream adds floating-point seconds in `gen_ai.chat_completions.streaming_time_per_output_token` to `model_request`. On normal completion, the enclosing model span (`call_llm` or ADK’s `generate_content`) also receives the observed APMPlus TTFT and TPOT attributes. Failed or interrupted attempts retain timing only on their own spans. Each valid sample is recorded once per SDK request in the corresponding histogram (unit `s`), with dimensions `gen_ai.request.model` and `gen_ai.operation.name=chat`, independently of trace sampling.
 
 `TPOT = receipt interval from the first to the last effective output delta / (total output tokens - 1)`.
 
