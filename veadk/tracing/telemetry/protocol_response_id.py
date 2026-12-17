@@ -47,8 +47,10 @@ from dataclasses import dataclass
 from typing import Any
 
 from opentelemetry import trace
-from opentelemetry.sdk.trace import Span as SDKSpan
 
+from veadk.tracing.telemetry.attributes.extractors.types import (
+    clear_span_attributes as _clear_attribute,
+)
 from veadk.tracing.telemetry.timing import current_model_span, response_field
 from veadk.utils.logger import get_logger, safe_info
 
@@ -158,15 +160,6 @@ def extract_response_id(value: Any) -> ProtocolResponseId | None:
 
 def _is_recording(span: trace.Span | None) -> bool:
     return span is not None and span.is_recording()
-
-
-def _clear_attribute(span: trace.Span | None, key: str) -> None:
-    """Drop a provisional value when a new attempt starts on the same span."""
-
-    if _is_recording(span) and isinstance(span, SDKSpan):
-        with span._lock:
-            if span.is_recording() and span._attributes is not None:
-                span._attributes.pop(key, None)
 
 
 class ProtocolResponseCapture:

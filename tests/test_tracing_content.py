@@ -304,6 +304,11 @@ def test_reasoning_is_distinct_from_answers_and_tool_calls():
         events = {event.name: event.attributes for event in span.events}
         assert span.attributes["gen_ai.prompt.0.type"] == "reasoning"
         assert span.attributes["gen_ai.completion.0.type"] == "reasoning"
+        assert span.attributes["gen_ai.completion.0.content"] == "plan"
+        assert (
+            span.attributes["gen_ai.completion.1.tool_calls.0.function.name"]
+            == "lookup"
+        )
         assert events["gen_ai.assistant.message"]["parts.0.type"] == "reasoning"
         assert events["gen_ai.assistant.message"]["parts.1.type"] == "text"
         assert events["gen_ai.choice"]["message.parts.0.type"] == "reasoning"
@@ -387,6 +392,28 @@ def test_answer_replacing_a_thought_does_not_inherit_its_type(partial):
         telemetry.trace_call_llm(context, "event", request, answer, span)
         assert span.attributes["gen_ai.completion.0.content"] == "42"
         assert span.attributes["gen_ai.completion.0.type"] == "text"
+
+
+@pytest.mark.parametrize("partial", [True, False])
+def test_tool_call_replaces_only_the_thought_at_the_same_index(partial):
+    context, request = _FakeInvocationContext(), _FakeLlmRequest()
+    thought = types.Part(text="plan", thought=True)
+    tool = types.Part.from_function_call(name="lookup", args={"city": "Oslo"})
+    with _start_test_span("call_llm") as span:
+        for parts, is_partial in (([thought], True), ([tool], partial)):
+            response = LlmResponse(
+                content=types.ModelContent(parts=parts), partial=is_partial
+            )
+            telemetry.trace_call_llm(context, "event", request, response, span)
+
+        attrs = span.attributes
+        assert "gen_ai.completion.0.type" not in attrs
+        assert "gen_ai.completion.0.content" not in attrs
+        assert attrs["gen_ai.completion.0.tool_calls.0.type"] == "function"
+        assert attrs["gen_ai.completion.0.tool_calls.0.function.name"] == "lookup"
+        choices = [event for event in span.events if event.name == "gen_ai.choice"]
+        assert choices[0].attributes["message.parts.0.type"] == "reasoning"
+        assert choices[-1].attributes["message.tool_calls.0.function.name"] == "lookup"
 
 
 def test_single_thought_is_not_a_plain_answer():

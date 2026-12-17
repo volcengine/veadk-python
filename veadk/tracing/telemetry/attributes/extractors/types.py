@@ -20,6 +20,7 @@ from google.adk.events import Event
 from google.adk.models.llm_request import LlmRequest
 from google.adk.models.llm_response import LlmResponse
 from google.adk.tools import BaseTool
+from opentelemetry.sdk.trace import Span as SDKSpan
 from opentelemetry.sdk.trace import _Span
 from opentelemetry.trace.span import Span
 from opentelemetry.util.types import Attributes
@@ -28,6 +29,15 @@ from opentelemetry.util.types import Attributes
 def _remove_none_attributes(attributes: dict[str, Any]) -> dict[str, Any]:
     """Remove None attribute values before sending them to OpenTelemetry."""
     return {key: value for key, value in attributes.items() if value is not None}
+
+
+def clear_span_attributes(span: Span | None, *keys: str) -> None:
+    """Remove provisional values together. OTel has no public removal API."""
+    if isinstance(span, SDKSpan) and span.is_recording():
+        with span._lock:
+            if span.is_recording() and span._attributes is not None:
+                for key in keys:
+                    span._attributes.pop(key, None)
 
 
 @dataclass
@@ -48,6 +58,7 @@ class ExtractorResponse:
             depending on the response type and extractor implementation.
         type: Specification of how the content should be applied to spans.
             Controls the span annotation method used.
+        remove_attributes: Stale span keys superseded by this response.
 
     Response Types:
         - "attribute": Sets span attributes using set_attribute()
@@ -64,6 +75,8 @@ class ExtractorResponse:
     `event`: span.add_event(...)
     `event_list`: span.add_event(...) for each event in the list
     """
+
+    remove_attributes: tuple[str, ...] = ()
 
     @staticmethod
     def update_span(
@@ -101,6 +114,8 @@ class ExtractorResponse:
                             span.set_attribute(k, v)
             else:
                 span.set_attribute(attr_name, res)  # type: ignore
+            if response.remove_attributes:
+                clear_span_attributes(span, *response.remove_attributes)
         elif response.type == "event":
             if isinstance(response.content, dict):
                 span.add_event(attr_name, _remove_none_attributes(response.content))

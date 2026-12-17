@@ -312,21 +312,25 @@ def llm_gen_ai_completion(params: LLMAttributesParams) -> ExtractorResponse:
         ExtractorResponse: Response containing list of structured completion messages
     """
     messages = []
+    stale_keys: list[str] = []
 
     content = params.llm_response.content
     if content and content.parts:
         for idx, part in enumerate(content.parts):
             message = {}
+            type_key = f"gen_ai.completion.{idx}.type"
+            was_reasoning = (params.span_attributes or {}).get(type_key) == "reasoning"
             if part.text:
                 message[f"gen_ai.completion.{idx}.role"] = content.role
                 message[f"gen_ai.completion.{idx}.content"] = part.text
-                type_key = f"gen_ai.completion.{idx}.type"
                 if getattr(part, "thought", False):
                     message[type_key] = "reasoning"
-                elif (params.span_attributes or {}).get(type_key) == "reasoning":
+                elif was_reasoning:
                     # Chunks reuse part indices. Leave ordinary answers untagged.
                     message[type_key] = "text"
             elif part.function_call:
+                if was_reasoning:
+                    stale_keys.extend((type_key, f"gen_ai.completion.{idx}.content"))
                 message[f"gen_ai.completion.{idx}.role"] = content.role
                 message[f"gen_ai.completion.{idx}.tool_calls.0.id"] = (
                     part.function_call.id
@@ -347,7 +351,7 @@ def llm_gen_ai_completion(params: LLMAttributesParams) -> ExtractorResponse:
 
             if message:
                 messages.append(message)
-    return ExtractorResponse(content=messages)
+    return ExtractorResponse(content=messages, remove_attributes=tuple(stale_keys))
 
 
 def llm_gen_ai_messages(params: LLMAttributesParams) -> ExtractorResponse:
