@@ -764,6 +764,10 @@ their `builtin:` bindings remain unchanged. The BFF supplies the ADK
 generated ADK artifacts through Studio media storage so downloads remain
 available after execution moves out of Runtime.
 
+The optional `context_search` built-in tool uses Context.dev search with
+Highlights by default. Set `CONTEXT_DEV_API_KEY` on the Studio server to enable
+its API calls; it uses your Context account and credits.
+
 Studio-owned tools that don't belong in VeADK's built-in catalog live in
 `frontend/server/studio_tools/extensions`. Studio discovers every public Python
 module in that directory at startup and calls its `register_tools(registry)`

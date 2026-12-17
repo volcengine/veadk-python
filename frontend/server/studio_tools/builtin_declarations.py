@@ -1122,6 +1122,16 @@ BUILTIN_TOOL_DECLARATIONS: dict[str, tuple[str, dict[str, Any]]] = {
             "type": "object",
         },
     ),
+    "context_search": (
+        "Search the public web with Context.dev and return query-relevant highlights.\n\nArgs:\n    query: A web search query of 1 to 500 characters.\n\nReturns:\n    Results with titles, URLs, content and content sources, or a safe error.",
+        {
+            "additionalProperties": False,
+            "properties": {"query": {"title": "Query", "type": "string"}},
+            "required": ["query"],
+            "title": "context_searchParams",
+            "type": "object",
+        },
+    ),
     "web_search": (
         "Search a query in websites.\n"
         "\n"
