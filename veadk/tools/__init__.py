@@ -25,6 +25,7 @@ from veadk.tools.demo_tools import get_city_weather, get_location_weather
 _BUILTIN_TOOLS: dict[str, str] = {
     # Web
     "web_search": "veadk.tools.builtin_tools.web_search:web_search",
+    "context_search": "veadk.tools.builtin_tools.context_search:context_search",
     "web_fetch": "veadk.tools.builtin_tools.web_fetch:web_fetch",
     "parallel_web_search": "veadk.tools.builtin_tools.parallel_web_search:parallel_web_search",
     "vesearch": "veadk.tools.builtin_tools.vesearch:vesearch",
