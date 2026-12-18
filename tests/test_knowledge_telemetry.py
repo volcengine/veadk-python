@@ -24,10 +24,10 @@ from opentelemetry.instrumentation.utils import suppress_instrumentation
 from opentelemetry.metrics._internal import _ProxyMeterProvider
 from opentelemetry.sdk.metrics import MeterProvider
 from opentelemetry.sdk.metrics.export import InMemoryMetricReader
-from opentelemetry.sdk.trace import TracerProvider
+from opentelemetry.sdk.trace import SpanLimits, TracerProvider
 from opentelemetry.sdk.trace.export import SimpleSpanProcessor
 from opentelemetry.sdk.trace.export.in_memory_span_exporter import InMemorySpanExporter
-from opentelemetry.sdk.trace.sampling import ALWAYS_OFF
+from opentelemetry.sdk.trace.sampling import ALWAYS_OFF, ALWAYS_ON
 
 from veadk.knowledgebase import KnowledgeBase
 from veadk.knowledgebase.backends import vikingdb_knowledge_backend as viking
@@ -44,7 +44,16 @@ RETRIEVAL_DURATION = "gen_ai.retrieval.duration"
 @pytest.fixture
 def telemetry(monkeypatch):
     exporter = InMemorySpanExporter()
-    tracer_provider = TracerProvider(shutdown_on_exit=False)
+    tracer_provider = TracerProvider(
+        sampler=ALWAYS_ON,
+        span_limits=SpanLimits(
+            max_attributes=128,
+            max_span_attributes=128,
+            max_attribute_length=SpanLimits.UNSET,
+            max_span_attribute_length=SpanLimits.UNSET,
+        ),
+        shutdown_on_exit=False,
+    )
     tracer_provider.add_span_processor(SimpleSpanProcessor(exporter))
     monkeypatch.setenv("OTEL_METRICS_EXEMPLAR_FILTER", "trace_based")
     reader = InMemoryMetricReader()
@@ -208,17 +217,33 @@ def test_sdk_ownership(monkeypatch, telemetry, enabled, keys, own, flag):
         assert PROBE not in sys.modules
 
 
-@pytest.mark.parametrize("provider", ["BytePlus", "volcengine", "unrecognized"])
-def test_retrieval_uses_known_backend_provider_only(monkeypatch, telemetry, provider):
+@pytest.mark.parametrize(
+    "provider,expected",
+    [
+        ("BytePlus", "byteplus"),
+        ("volcengine", "volcengine"),
+        ("volces", "volcengine"),
+        ("unrecognized", None),
+        ("", None),
+    ],
+)
+def test_retrieval_uses_known_backend_provider_only(
+    monkeypatch, telemetry, provider, expected
+):
     spans, points = telemetry
     install_probe(monkeypatch, keys=())
     sdk(monkeypatch, lambda **_: {})
     backend = kb(provider=provider)._backend
     assert KnowledgeBase(backend=backend).search("q") == []
     (retrieval,) = spans()
-    expected = provider.lower() if provider != "unrecognized" else None
     assert retrieval.attributes.get("gen_ai.provider.name") == expected
-    assert "gen_ai.provider.name" not in points()[RETRIEVAL_DURATION].attributes
+    labels = points()[RETRIEVAL_DURATION].attributes
+    assert "gen_ai.provider.name" not in labels
+    assert (
+        labels["veadk.knowledge.backend"]
+        == retrieval.attributes["veadk.knowledge.backend"]
+        == "viking"
+    )
 
 
 @pytest.mark.parametrize(
@@ -326,10 +351,11 @@ def test_http_failure_does_not_export_response(
     monkeypatch, telemetry, status, expected
 ):
     spans, points = telemetry
+    # 42 is an arbitrary nonzero code to exercise the API key error path.
     http_response(monkeypatch, {"code": 42, "message": "sensitive"}, status)
     with pytest.raises(ValueError, match="sensitive"):
         kb(http=True).search("question")
-    assert points()[CLIENT_DURATION].attributes["error.type"] == expected
+    assert {p.attributes["error.type"] for p in points().values()} == {expected}
     assert all(
         s.status.status_code == trace.StatusCode.ERROR
         and "sensitive" not in s.to_json()
@@ -374,6 +400,126 @@ def test_http_failure_marks_both_metrics_when_tracer_breaks(monkeypatch, telemet
     assert {name: p.attributes.get("error.type") for name, p in points().items()} == {
         CLIENT_DURATION: "503",
         RETRIEVAL_DURATION: "503",
+    }
+
+
+@pytest.mark.parametrize("top_k", ["unexpected text", True, -1, 2**63])
+def test_invalid_top_k_is_passed_through_but_never_exported(
+    monkeypatch, telemetry, top_k
+):
+    spans, _ = telemetry
+    monkeypatch.setenv("OBSERVABILITY_OPENTELEMETRY_TRACE_CONTENT", "false")
+
+    def search(**kwargs):
+        assert kwargs["limit"] is top_k
+        raise ValueError("invalid limit")
+
+    sdk(monkeypatch, search)
+    with pytest.raises(ValueError, match="invalid limit"):
+        kb().search("q", top_k=top_k)
+    assert "gen_ai.retrieval.top_k" not in spans()[-1].attributes
+
+
+@pytest.mark.parametrize("hit", [False, True])
+def test_successful_retry_replaces_failed_attempt(monkeypatch, telemetry, hit):
+    spans, _ = telemetry
+    original = viking.VikingDBKnowledgeBackend.search
+    hits = [{"content": "hit"}] if hit else []
+
+    def retry(self, **kwargs):
+        http_response(monkeypatch, {}, 503)
+        assert original(self, **kwargs) == []
+        http_response(monkeypatch, {"result_list": hits})
+        return original(self, **kwargs)
+
+    monkeypatch.setattr(viking.VikingDBKnowledgeBackend, "search", retry)
+    assert len(kb(http=True).search("q")) == len(hits)
+    first, second, retrieval = spans()
+    assert first.attributes["error.type"] == "503"
+    assert "error.type" not in second.attributes
+    assert "error.type" not in retrieval.attributes
+    assert retrieval.attributes["veadk.retrieval.result_count"] == len(hits)
+
+
+@pytest.mark.parametrize("nested", [False, True])
+def test_forwarded_backend_error_marks_retrieval(monkeypatch, telemetry, nested):
+    spans, points = telemetry
+    knowledge = kb(http=True)
+    inner = knowledge if nested else knowledge._backend
+
+    class ForwardingBackend(viking.VikingDBKnowledgeBackend):
+        def search(self, **kwargs):
+            return inner.search(**kwargs)
+
+    http_response(monkeypatch, {"message": "gateway"}, 503)
+    outer = KnowledgeBase(backend=ForwardingBackend(index="outer"))
+    assert outer.search("q") == []
+    assert spans()[-1].attributes["error.type"] == "503"
+    assert "gen_ai.retrieval.query.text" not in spans()[-1].attributes
+    assert "veadk.retrieval.result_count" not in spans()[-1].attributes
+    if not nested:
+        assert points()[RETRIEVAL_DURATION].attributes["error.type"] == "503"
+
+
+@pytest.mark.parametrize(
+    "status,body",
+    [
+        (200, {"documents": []}),
+        (503, {"message": "gateway"}),
+        (503, {"error": {"message": "gateway"}}),
+    ],
+)
+def test_context_search_distinguishes_empty_from_http_error(
+    monkeypatch, telemetry, status, body
+):
+    from veadk.knowledgebase.backends import context_search_backend
+
+    spans, points = telemetry
+    response = SimpleNamespace(ok=status == 200, status_code=status, json=lambda: body)
+    monkeypatch.setattr(
+        context_search_backend.requests, "post", lambda *a, **kw: response
+    )
+    backend = context_search_backend.ContextSearchBackend(
+        index="1",
+        context_search_engine_endpoint="https://example.invalid",
+        context_search_engine_apikey="test",
+    )
+    knowledge = KnowledgeBase(backend=backend)
+    if "error" in body:
+        with pytest.raises(ValueError, match="gateway"):
+            knowledge.search("q")
+    else:
+        assert knowledge.search("q") == []
+    (span,) = spans()
+    point = points()[RETRIEVAL_DURATION]
+    assert span.attributes["veadk.knowledge.backend"] == "context_search"
+    assert point.attributes["veadk.knowledge.backend"] == "context_search"
+    if status == 503:
+        assert span.status.status_code == trace.StatusCode.ERROR
+        assert span.attributes["error.type"] == point.attributes["error.type"] == "503"
+        assert "veadk.retrieval.result_count" not in span.attributes
+        assert "gen_ai.retrieval.query.text" not in span.attributes
+    else:
+        assert "error.type" not in point.attributes
+        assert span.attributes["veadk.retrieval.result_count"] == 0
+
+
+def test_surrogates_preserve_other_hits_on_otlp_wire(monkeypatch, telemetry):
+    from opentelemetry.exporter.otlp.proto.common.trace_encoder import encode_spans
+
+    spans, _ = telemetry
+    hits = [{"point_id": "bad\ud800"}, {"point_id": "ok", "content": "完整"}]
+    sdk(monkeypatch, lambda **_: {"result_list": hits})
+    entries = kb().search("q")
+    assert entries[0].metadata["id"] == "bad\ud800"
+    payload = encode_spans(spans())
+    client, retrieval = payload.resource_spans[0].scope_spans[0].spans
+    attrs = {attr.key: attr.value.string_value for attr in retrieval.attributes}
+    docs = json.loads(attrs["gen_ai.retrieval.documents"])
+    assert docs == [{"id": "bad\ud800"}, {"id": "ok", "content": "完整"}]
+    attrs = {attr.key: attr.value.string_value for attr in client.attributes}
+    assert json.loads(attrs["veadk.knowledge.viking.response"])["result_list"][1] == {
+        "point_id": "ok"
     }
 
 
@@ -440,7 +586,7 @@ def test_content_follows_veadk_policy(
     client, retrieval = spans()
     assert "private" not in client.to_json() + retrieval.to_json()
     assert "qqq" not in str(points())
-    assert "aaa" not in client.to_json()
+    assert "aaa" not in str(client.attributes)
     if not capture:
         assert "gen_ai.retrieval.query.text" not in retrieval.attributes
         assert "gen_ai.retrieval.documents" not in retrieval.attributes
@@ -617,6 +763,9 @@ def test_probe_metrics_setting_does_not_disable_veadk(monkeypatch, telemetry, ht
 
 def test_custom_backend_only_records_retrieval(telemetry):
     class CustomBackend(BaseKnowledgebaseBackend):
+        # The application's module may share a name with a built-in backend.
+        __module__ = "redis_backend"
+
         def precheck_index_naming(self):
             pass
 
@@ -684,17 +833,24 @@ def test_telemetry_failure_never_retries_or_replaces_business_call(
     assert seen == ["ok", "fail"]
 
 
-def test_broken_tracer_cannot_double_count_with_probe(monkeypatch, telemetry):
-    _, points = telemetry
+@pytest.mark.parametrize("failure", ["get_tracer", "start_span", "no_readers"])
+def test_active_probe_keeps_both_signals_if_takeover_fails(
+    monkeypatch, telemetry, failure, request
+):
+    spans, points = telemetry
     install_probe(monkeypatch)
+    probe_tracer = trace.get_tracer("test.probe")
     instrument = (
         metrics.get_meter_provider()
         .get_meter("test.probe")
         .create_histogram(CLIENT_DURATION, unit="s")
     )
+    calls = []
 
     def search(**kwargs):
+        calls.append(kwargs["query"])
         if not context.get_value(KEY):
+            probe_tracer.start_span(CLIENT).end()
             instrument.record(0.01)
         return {}
 
@@ -702,10 +858,24 @@ def test_broken_tracer_cannot_double_count_with_probe(monkeypatch, telemetry):
         raise RuntimeError("tracer unavailable")
 
     sdk(monkeypatch, search)
-    monkeypatch.setattr(trace, "get_tracer", broken)
+    if failure == "get_tracer":
+        monkeypatch.setattr(trace, "get_tracer", broken)
+    elif failure == "start_span":
+        tracer = SimpleNamespace(start_span=broken)
+        monkeypatch.setattr(trace, "get_tracer", lambda *args, **kwargs: tracer)
+    else:
+        provider = MeterProvider(metric_readers=[], shutdown_on_exit=False)
+        request.addfinalizer(provider.shutdown)
+        monkeypatch.setattr(metrics, "get_meter_provider", lambda: provider)
+
     assert kb().search("question") == []
-    assert points()[CLIENT_DURATION].count == 1
+    assert calls == ["question"]
     assert not context.get_value(KEY)
+    assert [s.instrumentation_scope.name for s in spans() if s.name == CLIENT] == [
+        "test.probe"
+    ]
+    point = points()[CLIENT_DURATION]
+    assert point.count == 1 and "instrumentation_source" not in point.attributes
 
 
 @pytest.mark.asyncio
@@ -773,3 +943,54 @@ def test_unavailable_instrumentation_context_does_not_block_search(
     monkeypatch.setattr(kb_telemetry, "is_instrumentation_enabled", broken)
     sdk(monkeypatch, lambda **_: {"result_list": [{"content": "hit"}]})
     assert kb().search("question")[0].content == "hit"
+
+
+@pytest.mark.parametrize("noop", [True, False], ids=["noop", "unsampled"])
+def test_backend_sees_parent_only_when_no_new_span_context(
+    monkeypatch, telemetry, noop, request
+):
+    caller = trace.get_tracer("caller")
+    if noop:
+        provider = trace.NoOpTracerProvider()
+    else:
+        provider = TracerProvider(sampler=ALWAYS_OFF, shutdown_on_exit=False)
+        request.addfinalizer(provider.shutdown)
+    monkeypatch.setattr(trace, "get_tracer_provider", lambda: provider)
+
+    def search(**kwargs):
+        current = trace.get_current_span()
+        child_ctx = current.get_span_context()
+        parent_ctx = parent.get_span_context()
+        if noop:
+            assert current is parent
+        else:
+            assert not current.is_recording()
+            assert child_ctx.trace_id == parent_ctx.trace_id
+            assert child_ctx.span_id != parent_ctx.span_id
+        current.add_event("backend")
+        return {}
+
+    sdk(monkeypatch, search)
+    with caller.start_as_current_span("parent") as parent:
+        assert kb().search("q") == []
+        assert trace.get_current_span() is parent
+    assert [event.name for event in parent.events] == (["backend"] if noop else [])
+
+
+def test_unhashable_meter_provider_records_both_durations(monkeypatch, telemetry):
+    @dataclass
+    class ForwardingProvider(metrics.MeterProvider):
+        delegate: metrics.MeterProvider
+
+        def get_meter(self, *args, **kwargs):
+            return self.delegate.get_meter(*args, **kwargs)
+
+    _, points = telemetry
+    provider = ForwardingProvider(metrics.get_meter_provider())
+    monkeypatch.setattr(metrics, "get_meter_provider", lambda: provider)
+    sdk(monkeypatch, lambda **_: {})
+    assert kb().search("q") == []
+    assert {name: p.count for name, p in points().items()} == {
+        CLIENT_DURATION: 1,
+        RETRIEVAL_DURATION: 1,
+    }

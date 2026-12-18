@@ -20,15 +20,17 @@ import json
 import sys
 import time
 from contextlib import nullcontext, suppress
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from functools import lru_cache
 
 from opentelemetry import context, metrics, trace
 from opentelemetry.instrumentation.utils import is_instrumentation_enabled
 from opentelemetry.metrics._internal import _ProxyMeterProvider
+from opentelemetry.sdk.metrics import MeterProvider as SDKMeterProvider
 
 from veadk.knowledgebase.entry import KnowledgebaseEntry, _is_score
 from veadk.tracing.telemetry.content_tracing import should_trace_content
+from veadk.utils.cloud_provider import normalize_cloud_provider
 from veadk.version import VERSION
 
 _SCOPE = "veadk.knowledgebase"
@@ -59,20 +61,27 @@ def _probe_support() -> bool | None:
             return False
         # A single key suppresses both signals. An active probe can have its own
         # providers even if the global providers still point at no-ops.
-        return not isinstance(
+        if isinstance(
             trace.get_tracer_provider(),
             (trace.ProxyTracerProvider, trace.NoOpTracerProvider),
-        ) and not isinstance(
-            metrics.get_meter_provider(),
-            (_ProxyMeterProvider, metrics.NoOpMeterProvider),
-        )
+        ):
+            return False
+        provider = metrics.get_meter_provider()
+        if isinstance(provider, (_ProxyMeterProvider, metrics.NoOpMeterProvider)):
+            return False
+        # Auto-configuration can install a real SDK provider with no readers.
+        # The public MeterProvider API has no reader discovery method.
+        if type(provider) is SDKMeterProvider:
+            return bool(provider._sdk_config.metric_readers)
+        return True
     except Exception:
         # A broken capability check must not turn into a second SDK measurement.
         return False
 
 
-@lru_cache(maxsize=4)
-def _histogram(provider: metrics.MeterProvider, client: bool) -> metrics.Histogram:
+def _create_histogram(
+    provider: metrics.MeterProvider, client: bool
+) -> metrics.Histogram:
     meter = provider.get_meter(_SCOPE, VERSION)
     return meter.create_histogram(
         "knowledge.client.operation.duration"
@@ -85,9 +94,30 @@ def _histogram(provider: metrics.MeterProvider, client: bool) -> metrics.Histogr
     )
 
 
+_cached_histogram = lru_cache(maxsize=4)(_create_histogram)
+
+
+def _histogram(provider: metrics.MeterProvider, client: bool) -> metrics.Histogram:
+    # Forwarding providers can be unhashable or implement value-based equality.
+    if type(provider).__hash__ is object.__hash__:
+        return _cached_histogram(provider, client)
+    return _create_histogram(provider, client)
+
+
+def _safe_text(value: str) -> str:
+    # Escape lone surrogates so OTLP can encode the rest of the attribute.
+    return value.encode("utf-8", "backslashreplace").decode("utf-8")
+
+
+def _valid_top_k(value: object) -> bool:
+    return type(value) is int and 0 < value < 2**63
+
+
 def _json(value: object) -> str:
     # The Python trace SDK rejects arrays of objects in span attributes.
-    return json.dumps(value, ensure_ascii=False, allow_nan=False, separators=(",", ":"))
+    return _safe_text(
+        json.dumps(value, ensure_ascii=False, allow_nan=False, separators=(",", ":"))
+    )
 
 
 def _valid_id(value: object) -> bool:
@@ -129,12 +159,12 @@ def _viking_hit(hit: dict) -> dict:
     return summary
 
 
-@dataclass
-class _RetrievalStatus:
-    """Share only the HTTP outcome with the matching logical retrieval."""
-
-    backend_id: int
-    error_type: str | None = None
+def record_retrieval_error(outcome: object, error_type: str) -> None:
+    """Associate an HTTP failure with the actual return value or exception."""
+    with suppress(Exception):
+        failures = context.get_value(_RETRIEVAL)
+        if failures is not None:
+            failures.append((outcome, error_type))
 
 
 @dataclass
@@ -143,31 +173,30 @@ class SearchObservation:
     response: dict | None = None
     error_type: str | None = None
 
-    def record_http_error(self, backend: object, status: int) -> None:
-        self.error_type = str(status)
-        # The API key path may return an empty list without raising on HTTP errors.
-        # Only propagate to a retrieval of this backend, not an enclosing fallback.
-        with suppress(Exception):
-            current = context.get_value(_RETRIEVAL)
-            if isinstance(current, _RetrievalStatus) and current.backend_id == id(
-                backend
-            ):
-                current.error_type = self.error_type
+    failures: list[tuple[object, str]] = field(default_factory=list, repr=False)
+
+    def match_outcome(self, outcome: object) -> None:
+        # A retry or fallback can return another, equally empty list. Only an
+        # exact pass-through should inherit a failed attempt's status.
+        for failed, error_type in self.failures:
+            if failed is outcome:
+                self.error_type = error_type
+                break
 
     def record_content(self, span: trace.Span, query: str, top_k: int) -> None:
         if self.error_type or not span.is_recording() or not should_trace_content():
             return
         text = query[:_CONTENT_LIMIT]
         if self.entries is not None:
-            span.set_attribute("gen_ai.retrieval.query.text", text)
+            span.set_attribute("gen_ai.retrieval.query.text", _safe_text(text))
             span.set_attribute(
                 "gen_ai.retrieval.documents", _json(_documents(self.entries))
             )
         elif self.response is not None:
-            span.set_attribute(
-                "veadk.knowledge.viking.request",
-                _json({"query": text, "limit": top_k}),
-            )
+            request: dict[str, str | int] = {"query": text}
+            if _valid_top_k(top_k):
+                request["limit"] = top_k
+            span.set_attribute("veadk.knowledge.viking.request", _json(request))
             hits = self.response.get("result_list") or []
             if isinstance(hits, list):
                 summaries = [
@@ -215,17 +244,14 @@ class _SearchScope:
         self.start = time.time_ns()
         self.tick = time.perf_counter_ns()
         attributes = self.labels.copy()
-        self.status = None
         if self.backend is not None:
-            self.status = _RetrievalStatus(id(self.backend))
             with suppress(Exception):
                 provider = getattr(self.backend, "cloud_provider", None)
-                if isinstance(provider, str) and provider.lower() in (
-                    "volcengine",
-                    "byteplus",
-                ):
-                    attributes["gen_ai.provider.name"] = provider.lower()
-        with suppress(Exception):
+                if isinstance(provider, str) and provider.strip():
+                    attributes["gen_ai.provider.name"] = normalize_cloud_provider(
+                        provider
+                    )
+        try:
             self.span = trace.get_tracer(_SCOPE, VERSION).start_span(
                 self.name,
                 kind=trace.SpanKind.CLIENT
@@ -234,12 +260,26 @@ class _SearchScope:
                 attributes=attributes,
                 start_time=self.start,
             )
+        except Exception:
+            # Revoke takeover before the SDK runs. A sampling decision, unlike
+            # an exception, still returns a span and must keep ownership.
+            if self.probe_token is not None:
+                self.enabled = False
+                with suppress(Exception):
+                    context.detach(self.probe_token)
+                return self.observation
         # Failure reporting for metrics must work even when span creation fails.
         with suppress(Exception):
             ctx = context.get_current()
-            if self.status is not None:
-                ctx = context.set_value(_RETRIEVAL, self.status, ctx)
-            if self.span is not trace.INVALID_SPAN:
+            if self.backend is not None:
+                ctx = context.set_value(_RETRIEVAL, self.observation.failures, ctx)
+            # A no-op tracer can return a non-recording copy of a live parent.
+            # Propagate unsampled children that have their own span ID.
+            if self.span is not trace.INVALID_SPAN and (
+                self.span.is_recording()
+                or self.span.get_span_context()
+                != trace.get_current_span(ctx).get_span_context()
+            ):
                 ctx = trace.set_span_in_context(self.span, ctx)
             self.token = context.attach(ctx)
         return self.observation
@@ -250,10 +290,9 @@ class _SearchScope:
         elapsed = time.perf_counter_ns() - self.tick
         try:
             observation = self.observation
-            if self.status is not None:
-                observation.error_type = self.status.error_type
-            if exc_type is not None and not observation.error_type:
-                observation.error_type = exc_type.__qualname__
+            if exc_type is not None:
+                observation.match_outcome(exc)
+                observation.error_type = observation.error_type or exc_type.__qualname__
             if observation.error_type:
                 self.labels["error.type"] = observation.error_type
                 with suppress(Exception):
@@ -261,7 +300,8 @@ class _SearchScope:
                     self.span.set_status(trace.StatusCode.ERROR)
             with suppress(Exception):
                 if self.backend is not None:
-                    self.span.set_attribute("gen_ai.retrieval.top_k", self.top_k)
+                    if _valid_top_k(self.top_k):
+                        self.span.set_attribute("gen_ai.retrieval.top_k", self.top_k)
                     if not observation.error_type and observation.entries is not None:
                         self.span.set_attribute(
                             "veadk.retrieval.result_count", len(observation.entries)
@@ -273,18 +313,39 @@ class _SearchScope:
                     elapsed / 1e9, self.labels
                 )
         finally:
+            self.observation.failures.clear()
             for token in (self.token, self.probe_token):
                 if token is not None:
                     with suppress(Exception):
                         context.detach(token)
+            # Forward the exact outcome to an enclosing retrieval after detaching
+            # this scope. KnowledgeBase.search normalizes hits into a new list.
+            outcome = exc if exc is not None else self.observation.entries
+            if self.observation.error_type and outcome is not None:
+                record_retrieval_error(outcome, self.observation.error_type)
             with suppress(Exception):
                 self.span.end(end_time=self.start + elapsed)
 
 
+# Classify directly supplied built-ins without importing optional dependencies.
+_BACKEND_NAMES = {
+    "veadk.knowledgebase.backends.in_memory_backend": "local",
+    "veadk.knowledgebase.backends.opensearch_backend": "opensearch",
+    "veadk.knowledgebase.backends.redis_backend": "redis",
+    "veadk.knowledgebase.backends.milvus_backend": "milvus",
+    "veadk.knowledgebase.backends.tos_vector_backend": "tos_vector",
+    "veadk.knowledgebase.backends.vikingdb_knowledge_backend": "viking",
+    "veadk.knowledgebase.backends.context_search_backend": "context_search",
+    "veadk.knowledgebase.backends.openviking_backend": "openviking",
+}
+
+
 def retrieval(backend: object, instance: object, query: str, top_k: int):
+    if not isinstance(backend, str):
+        backend = _BACKEND_NAMES.get(type(instance).__module__, "custom")
     return _SearchScope(
         "retrieval",
-        {"veadk.knowledge.backend": backend if isinstance(backend, str) else "custom"},
+        {"veadk.knowledge.backend": backend},
         query,
         top_k,
         backend=instance,

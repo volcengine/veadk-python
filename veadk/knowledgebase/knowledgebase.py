@@ -269,6 +269,7 @@ class KnowledgeBase(BaseModel):
 
         with retrieval(self.backend, self._backend, query, top_k) as observation:
             _entries = self._backend.search(query=query, top_k=top_k, **kwargs)
+            observation.match_outcome(_entries)
 
             entries = []
             for entry in _entries:

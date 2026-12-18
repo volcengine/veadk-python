@@ -27,16 +27,18 @@ With tracing enabled, each call to `KnowledgeBase.search` records the full retri
 | Full retrieval across any backend | `retrieval` (`INTERNAL`) | `gen_ai.retrieval.duration` |
 | One Viking search request | `knowledge_search_knowledge` (`CLIENT`) | `knowledge.client.operation.duration` |
 
-For Viking searches, the `retrieval` span sets `gen_ai.provider.name` from the backend's `cloud_provider` configuration (`volcengine` or `byteplus`). VeADK omits the attribute when it cannot identify the provider. This attribute is not a metric dimension.
+The full retrieval span and duration metric use the same `veadk.knowledge.backend` label whether you pass a built-in backend by name or by instance. Custom backends use `custom`.
+
+For Viking searches, the `retrieval` span sets `gen_ai.provider.name` from the backend's `cloud_provider` configuration (`volcengine` or `byteplus`), normalizing `volces` to `volcengine`. VeADK omits the attribute when it cannot identify the provider. This attribute is not a metric dimension.
 
 VeADK records HTTP requests that use an API key and SDK requests with no active probe. When an SDK probe is active, VeADK takes over client instrumentation and suppresses the probe for that call only when both conditions hold.
 
 - The probe lists `suppress_viking_knowledge_instrumentation` in `supported_suppression_keys`.
-- Both global OpenTelemetry providers, `TracerProvider` and `MeterProvider`, are configured with non-no-op implementations. Trace sampling decisions do not affect ownership.
+- Both global OpenTelemetry providers, `TracerProvider` and `MeterProvider`, are configured with non-no-op implementations. The standard Python SDK `MeterProvider` needs at least one `MetricReader`.
 
-You can upgrade VeADK and the probe in either order. Until both conditions hold, the active probe continues to record SDK client data according to its own settings, and VeADK records the full retrieval. If the probe has separate providers, VeADK sends client data to the destinations configured on the global providers once it takes over.
+You can upgrade VeADK and the probe in either order. If either condition is unmet or VeADK encounters an exception starting the client span, the active probe continues to record SDK client data according to its own settings, and VeADK records the full retrieval. Normal trace sampling decisions do not affect ownership. If the probe has separate providers, VeADK sends client data to the destinations configured on the global providers once it takes over.
 
-When a Viking HTTP request fails, even without a business error code in the response, VeADK marks both spans as failed, records `error.type` on the duration metrics, and omits the result count and content. Search return values and exception behavior stay unchanged.
+When a Viking API key request or Context Search request encounters an HTTP error, a retrieval that propagates the same result or exception is marked as failed even if the response lacks a business error code. VeADK records `error.type` on the duration metric and omits the result count and content. After a successful retry or fallback, the full retrieval reflects the final outcome. The failed Viking attempt remains visible in its own client span and metric. Search return values and exception behavior stay unchanged.
 
 VeADK records durations through the global OpenTelemetry `MeterProvider`. Of these two metrics, only the client duration recorded by VeADK carries `instrumentation_source=veadk`.
 
@@ -48,7 +50,7 @@ By default, VeADK captures content on both spans. Each span previews up to the f
 | --- | --- | --- |
 | Full retrieval | `gen_ai.retrieval.query.text` | Query text |
 | Full retrieval | `gen_ai.retrieval.documents` | A JSON array string. The combined `content` across all hits is limited to 1,024 characters. The only metadata fields captured are a nonempty string `id` and a finite numeric `score`. Missing or invalid fields are omitted. |
-| Viking client | `veadk.knowledge.viking.request` | A JSON string containing `query` and `limit` |
+| Viking client | `veadk.knowledge.viking.request` | A JSON string containing `query`. VeADK records `limit` and the full retrieval's `gen_ai.retrieval.top_k` only for positive integers within the signed 64-bit range. |
 | Viking client | `veadk.knowledge.viking.response` | A JSON string whose `result_list` includes only the available `point_id`, `doc_id`, `chunk_id`, `score`, and `rerank_score` fields. It omits the matched text. |
 
 The OpenTelemetry SDK applies its attribute length limit after serialization. A low `OTEL_SPAN_ATTRIBUTE_VALUE_LENGTH_LIMIT` or `OTEL_ATTRIBUTE_VALUE_LENGTH_LIMIT` can truncate the JSON string and make it invalid.

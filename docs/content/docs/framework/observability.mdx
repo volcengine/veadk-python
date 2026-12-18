@@ -27,16 +27,18 @@ VeADK 的可观测能力遵循 [OpenTelemetry](https://opentelemetry.io/docs/spe
 | 所有后端的完整检索 | `retrieval`（`INTERNAL`） | `gen_ai.retrieval.duration` |
 | 单次 Viking 检索请求 | `knowledge_search_knowledge`（`CLIENT`） | `knowledge.client.operation.duration` |
 
-Viking 检索的 `retrieval` span 从后端配置 `cloud_provider` 读取 `gen_ai.provider.name`（`volcengine` 或 `byteplus`）。无法识别提供方时省略该属性。该属性不作为指标维度。
+通过名称或实例传入同一个内置后端时，完整检索的 span 和耗时指标使用相同的 `veadk.knowledge.backend` 标签。自定义后端使用 `custom`。
+
+Viking 检索的 `retrieval` span 从后端配置 `cloud_provider` 读取 `gen_ai.provider.name`（`volcengine` 或 `byteplus`），其中 `volces` 归一为 `volcengine`。无法识别提供方时省略该属性。该属性不作为指标维度。
 
 VeADK 记录使用 API Key 的 HTTP 请求和未启用探针的 SDK 请求。若已启用 SDK 探针，VeADK 仅在以下两个条件都满足时接管客户端采集，并且只在此次调用中抑制探针。
 
 - 探针的 `supported_suppression_keys` 包含 `suppress_viking_knowledge_instrumentation`。
-- 全局 OpenTelemetry `TracerProvider` 和 `MeterProvider` 均已配置，且都不是空实现。Trace 采样决策不影响接管。
+- 全局 OpenTelemetry `TracerProvider` 和 `MeterProvider` 均已配置，且都不是空实现。使用标准 Python SDK 的 `MeterProvider` 时，至少要配置一个 `MetricReader`。
 
-VeADK 与探针可以按任意顺序升级。上述条件未全部满足时，已启用的探针仍按自身配置采集 SDK 客户端数据，VeADK 记录完整检索。若探针使用独立的 Provider，VeADK 接管后会将客户端数据发往全局 Provider 配置的目的地。
+VeADK 与探针可以按任意顺序升级。如果条件未全部满足，或 VeADK 启动客户端 span 时发生异常，已启用的探针仍按自身配置采集 SDK 客户端数据，VeADK 记录完整检索。正常的 Trace 采样决策不影响接管。若探针使用独立的 Provider，VeADK 接管后会将客户端数据发往全局 Provider 配置的目的地。
 
-Viking 的 HTTP 请求失败时，即使响应中缺少业务错误码，VeADK 也会将两层 span 标记为失败，在耗时指标中记录 `error.type`，并省略命中数和正文。检索原有的返回值和异常行为保持不变。
+Viking 的 API Key 请求和 Context Search 请求发生 HTTP 错误时，即使响应中缺少业务错误码，VeADK 也会将原样返回该结果或抛出该异常的检索标记为失败，在耗时指标中记录 `error.type`，并省略命中数和正文。重试成功或返回备用结果时，完整检索按最终结果记录。失败的 Viking 请求仍保留在对应的客户端 span 和指标中。检索原有的返回值和异常行为保持不变。
 
 VeADK 通过全局 OpenTelemetry `MeterProvider` 记录耗时。两项指标中，只有 VeADK 自行记录的客户端耗时带有 `instrumentation_source=veadk`。
 
@@ -48,7 +50,7 @@ VeADK 默认在两层 span 中记录内容。每层最多预览前 20 条命中�
 | --- | --- | --- |
 | 完整检索 | `gen_ai.retrieval.query.text` | 查询文本 |
 | 完整检索 | `gen_ai.retrieval.documents` | JSON 数组字符串。所有命中的 `content` 合计最多 1024 个字符。元数据中只记录非空字符串 `id` 和有限数值 `score`，缺失或无效的字段会省略。 |
-| Viking 客户端 | `veadk.knowledge.viking.request` | 包含 `query` 和 `limit` 的 JSON 字符串 |
+| Viking 客户端 | `veadk.knowledge.viking.request` | 包含 `query` 的 JSON 字符串。`limit` 和完整检索的 `gen_ai.retrieval.top_k` 仅记录 64 位有符号整数范围内的正整数。 |
 | Viking 客户端 | `veadk.knowledge.viking.response` | JSON 字符串。`result_list` 只包含可用的 `point_id`、`doc_id`、`chunk_id`、`score` 和 `rerank_score`，不重复记录命中正文。 |
 
 OpenTelemetry SDK 的属性长度限制还会作用于序列化后的字符串。如果配置了较小的 `OTEL_SPAN_ATTRIBUTE_VALUE_LENGTH_LIMIT` 或 `OTEL_ATTRIBUTE_VALUE_LENGTH_LIMIT`，截断后的 JSON 可能无法解析。

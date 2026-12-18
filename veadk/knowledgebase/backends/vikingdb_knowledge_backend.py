@@ -36,7 +36,11 @@ from veadk.configs.database_configs import NormalTOSConfig, TOSConfig
 from veadk.integrations.ve_tos.ve_tos import VeTOS
 from veadk.knowledgebase.backends.base_backend import BaseKnowledgebaseBackend
 from veadk.knowledgebase.entry import KnowledgebaseEntry, _is_score
-from veadk.knowledgebase.telemetry import SearchObservation, viking_search
+from veadk.knowledgebase.telemetry import (
+    SearchObservation,
+    record_retrieval_error,
+    viking_search,
+)
 from veadk.utils.logger import get_logger
 from veadk.utils.misc import formatted_timestamp, getenv
 
@@ -746,6 +750,10 @@ class VikingDBKnowledgeBackend(BaseKnowledgebaseBackend):
             )
 
             with viking_search(self.index, query, top_k, sdk=True) as observation:
+                # On HTTP 200, volcengine 1.0.228 reads data without checking
+                # or returning the top-level code. A nonzero code with data={}
+                # would look like zero matches. Rely on SDK exceptions here
+                # because an empty result_list alone cannot establish failure.
                 response = self._viking_sdk_client.search_knowledge(
                     collection_name=self.index,
                     project=self.volcengine_project,
@@ -790,6 +798,8 @@ class VikingDBKnowledgeBackend(BaseKnowledgebaseBackend):
                     )
                 )
 
+        if observation.error_type:
+            record_retrieval_error(entries, observation.error_type)
         return entries
 
     def _set_service_info(self) -> VeIAMCredential:
@@ -872,7 +882,7 @@ class VikingDBKnowledgeBackend(BaseKnowledgebaseBackend):
             )
         if not response.ok:
             if search_observation is not None:
-                search_observation.record_http_error(self, response.status_code)
+                search_observation.error_type = str(response.status_code)
             logger.error(
                 f"VikingDBKnowledgeBackend error during request: {response.json()}"
             )
