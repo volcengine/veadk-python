@@ -27,10 +27,17 @@ from opentelemetry.sdk.trace import TracerProvider
 from opentelemetry.sdk.trace.export import SimpleSpanProcessor
 from opentelemetry.sdk.trace.export.in_memory_span_exporter import InMemorySpanExporter
 
+from veadk.consts import VERSION
 from veadk.skills import materializer, registry
 from veadk.skills import telemetry as skill_telemetry
 from veadk.skills.skill import Skill
 from veadk.tracing.telemetry import portal_metrics, telemetry
+
+METRIC_IDENTITY = {
+    "veadk_source": "veadk",
+    "veadk_version": VERSION,
+    "user_agent": f"VeADK/{VERSION}",
+}
 
 
 @pytest.fixture
@@ -102,7 +109,9 @@ def test_download_cache_and_corruption(observation, remote, tmp_path):
         "skill_version": "sv-one",
         "skill_space_id": "sp-one",
     }
-    assert points(observation[0], "gen_ai_skill_download_count") == [(labels, 3)]
+    assert points(observation[0], "gen_ai_skill_download_count") == [
+        (labels | METRIC_IDENTITY, 3)
+    ]
     spans = observation[1].get_finished_spans()
     assert all(s.attributes["skill.name"] == "demo" for s in spans)
     assert all(s.attributes["skill.download.outcome"] == "success" for s in spans)
@@ -130,7 +139,7 @@ def test_download_error_does_not_export_exception_text(
     with pytest.raises(RuntimeError, match="DO_NOT_EXPORT"):
         materializer.materialize_remote_skill(skill, cache_dir=tmp_path)
     assert points(observation[0], "gen_ai_skill_download_count") == [
-        (skill_telemetry.skill_identity(skill), 1)
+        (skill_telemetry.skill_identity(skill) | METRIC_IDENTITY, 1)
     ]
     span = observation[1].get_finished_spans()[0]
     assert span.attributes["skill.download.outcome"] == "error"
@@ -180,6 +189,7 @@ async def test_real_adk_cached_loads_keep_identity_and_count_each_response(
                 "skill_name": "demo",
                 "skill_version": "sv-one",
                 "skill_space_id": "sp-one",
+                **METRIC_IDENTITY,
             },
             2,
         )
@@ -340,6 +350,7 @@ def test_default_proxy_instruments_are_bounded_and_support_late_provider():
         from opentelemetry import metrics
         from opentelemetry.sdk.metrics import MeterProvider
         from opentelemetry.sdk.metrics.export import InMemoryMetricReader
+        from veadk.consts import VERSION
         from veadk.tracing.telemetry.portal_metrics import portal_metric_recorder as recorder
 
         proxy = metrics.get_meter_provider()
@@ -368,8 +379,9 @@ def test_default_proxy_instruments_are_bounded_and_support_late_provider():
                       for r in data.resource_metrics for s in r.scope_metrics for m in s.metrics}
             assert {s.scope.name for r in data.resource_metrics for s in r.scope_metrics for m in s.metrics if m.name in {"gen_ai_skill_load_count", "gen_ai_skill_download_count"}} == {"veadk_portal"}
             assert {m.unit for r in data.resource_metrics for s in r.scope_metrics for m in s.metrics if m.name.startswith("gen_ai_skill_")} == {"1"}
-            assert values["gen_ai_skill_load_count"] == [(labels, 3)], values
-            assert values["gen_ai_skill_download_count"] == [(labels, 3)], values
+            expected_labels = labels | {"veadk_source": "veadk", "veadk_version": VERSION, "user_agent": f"VeADK/{VERSION}"}
+            assert values["gen_ai_skill_load_count"] == [(expected_labels, 3)], values
+            assert values["gen_ai_skill_download_count"] == [(expected_labels, 3)], values
         finally:
             provider.shutdown()
     """)
@@ -415,4 +427,4 @@ def test_recording_failure_does_not_escape(monkeypatch, metric_name):
         "skill_space_id": "",
     }
     record(labels)
-    broken_add.assert_called_once_with(1, labels)
+    broken_add.assert_called_once_with(1, labels | METRIC_IDENTITY)

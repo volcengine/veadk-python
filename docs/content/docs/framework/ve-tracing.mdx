@@ -27,6 +27,8 @@ VeADK 创建的 CozeLoop、APMPlus 和 TLS exporter 会在 Trace 上报请求中
 
 每个 exporter 的 `headers` 参数可以覆盖默认值或添加请求头，平台配置中的鉴权和路由字段优先。Agent 的模型请求自定义头仅用于模型调用。宿主自行创建的 exporter 使用宿主配置。
 
+VeADK 自动记录的模型、工具、Skill 和流式性能指标在打点时补齐 `veadk_source`、`veadk_version` 和 `user_agent`，由现有 MeterProvider 和标准 `OTLPMetricExporter` 导出，包含 AgentKit 平台默认观测链路，无需额外配置。这三个 label 使用小写和下划线，取值分别与 VeADK 默认请求头 `veadk-source`、`veadk-version` 和 `User-Agent` 一致，并覆盖同名属性；其他属性和指标数值保持不变。exporter 的自定义请求头不会改变这些指标标签。请求 ID、加密标识和鉴权信息不会加入标签；ADK 原生指标和其他库的打点不受此逻辑影响。
+
 ## CozeLoop 平台
 
 将 VeADK 开发的智能体接入扣子罗盘后，你可以通过扣子罗盘的 Trace 功能观测调用链路，或通过其评测功能对 Agent 进行评测。
