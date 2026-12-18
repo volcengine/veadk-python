@@ -35,7 +35,6 @@ from volcenginesdkarkruntime.types.responses import (
     ResponseOutputMessage,
     ResponseOutputText,
     ResponseFunctionToolCall,
-    ResponseReasoningSummaryTextDeltaEvent,
     ResponseTextDeltaEvent,
     ResponseCompletedEvent,
     ResponseIncompleteEvent,
@@ -615,6 +614,20 @@ def record_logs(raw_response: ArkTypeResponse):
         logger.exception("Failed to record Ark response logs")
 
 
+def _reasoning_text(output: ResponseReasoningItem) -> str:
+    for field in ("summary", "content"):
+        texts = []
+        for item in response_field(output, field) or []:
+            if field == "content" and response_field(item, "type") != "reasoning_text":
+                continue
+            text = response_field(item, "text")
+            if isinstance(text, str) and text:
+                texts.append(text)
+        if texts:
+            return "\n".join(texts)
+    return ""
+
+
 def event_to_generate_content_response(
     event: Union[ArkTypeResponse, ResponseStreamEvent],
     *,
@@ -625,12 +638,9 @@ def event_to_generate_content_response(
     if not is_partial:
         for output in event.output:
             if isinstance(output, ResponseReasoningItem):
-                parts.append(
-                    types.Part(
-                        text="\n".join([summary.text for summary in output.summary]),
-                        thought=True,
-                    )
-                )
+                text = _reasoning_text(output)
+                if text:
+                    parts.append(types.Part(text=text, thought=True))
             elif isinstance(output, ResponseOutputMessage):
                 text = ""
                 if isinstance(output.content, list):
@@ -647,8 +657,15 @@ def event_to_generate_content_response(
                 parts.append(part)
 
     else:
-        if isinstance(event, ResponseReasoningSummaryTextDeltaEvent):
-            parts.append(types.Part(text=event.delta, thought=True))
+        # Older Ark SDKs may decode reasoning_text deltas as ResponseCreatedEvent.
+        if response_field(event, "type") in (
+            "response.reasoning_summary_text.delta",
+            "response.reasoning_text.delta",
+        ):
+            delta = response_field(event, "delta")
+            if not isinstance(delta, str) or not delta:
+                return None
+            parts.append(types.Part(text=delta, thought=True))
         elif isinstance(event, ResponseTextDeltaEvent):
             parts.append(types.Part.from_text(text=event.delta))
         elif isinstance(event, ResponseCompletedEvent) or isinstance(
