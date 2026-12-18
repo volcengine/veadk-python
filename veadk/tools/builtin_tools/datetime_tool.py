@@ -170,6 +170,9 @@ def _action_diff(value: str | None, value2: str | None, timezone: str | None) ->
     start = _parse(value, timezone)
     end = _parse(value2, timezone)
     delta = end - start
+    if start.tzinfo is end.tzinfo:
+        # Python subtraction ignores offset changes when tzinfo is shared.
+        delta += start.utcoffset() - end.utcoffset()
     seconds = delta.total_seconds()
     return {
         "seconds": seconds,
@@ -209,7 +212,7 @@ def datetime(
     """Work with dates and times, including timezone conversions.
 
     Use this tool for the current time, parsing or formatting a timestamp,
-    converting a timestamp between timezones, computing the difference between
+    converting a timestamp between timezones, computing the elapsed time between
     two timestamps, or adding a duration. Timestamps without an explicit offset
     use ``timezone`` (default UTC).
 
