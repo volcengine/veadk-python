@@ -25,6 +25,7 @@ from typing_extensions import override
 
 import veadk.config  # noqa E401
 from veadk.knowledgebase.backends.base_backend import BaseKnowledgebaseBackend
+from veadk.knowledgebase.telemetry import record_retrieval_error
 from veadk.utils.logger import get_logger
 from veadk.utils.volcengine_sign import ve_request
 import requests
@@ -413,6 +414,19 @@ class ContextSearchBackend(BaseKnowledgebaseBackend):
         url = f"{self.context_search_engine_endpoint}/v2/search"
         json_data = {"text": query, "size": top_k}
         response = requests.post(url, json=json_data, headers=headers)
+        try:
+            entries = self._parse_search_response(response)
+        except Exception as exc:
+            if not response.ok:
+                record_retrieval_error(exc, str(response.status_code))
+            raise
+        # Preserve the existing return value even for JSON gateway errors.
+        if not response.ok:
+            record_retrieval_error(entries, str(response.status_code))
+        return entries
+
+    @staticmethod
+    def _parse_search_response(response: requests.Response) -> list[str]:
         try:
             result = response.json()
         except ValueError:

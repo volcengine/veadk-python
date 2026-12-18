@@ -16,6 +16,7 @@ import asyncio
 import json
 import os
 import re
+from contextlib import suppress
 from pathlib import Path
 from typing import Any, Literal
 
@@ -25,7 +26,7 @@ from typing_extensions import override
 from volcengine.auth.SignerV4 import SignerV4
 from volcengine.base.Request import Request
 from volcengine.Credentials import Credentials
-from volcengine.viking_knowledgebase import VikingKnowledgeBaseService
+from volcengine.viking_knowledgebase import VikingKnowledgeBaseService as _VikingSDK
 
 import veadk.config  # noqa E401
 from veadk.auth.veauth.utils import (
@@ -35,11 +36,39 @@ from veadk.auth.veauth.utils import (
 from veadk.configs.database_configs import NormalTOSConfig, TOSConfig
 from veadk.integrations.ve_tos.ve_tos import VeTOS
 from veadk.knowledgebase.backends.base_backend import BaseKnowledgebaseBackend
-from veadk.knowledgebase.entry import KnowledgebaseEntry
+from veadk.knowledgebase.entry import KnowledgebaseEntry, _is_score
+from veadk.knowledgebase.telemetry import record_retrieval_error, viking_search
 from veadk.utils.logger import get_logger
 from veadk.utils.misc import formatted_timestamp, getenv
 
 logger = get_logger(__name__)
+
+_SEARCH_PATH = "/api/knowledge/collection/search_knowledge"
+
+
+def _close_search_session(client: _VikingSDK) -> None:
+    # A failed SDK constructor may have only partially initialized the client.
+    # Cleanup must never mask a search or initialization exception.
+    with suppress(Exception):
+        client.session.close()
+
+
+class VikingKnowledgeBaseService(_VikingSDK):
+    """Use the SDK's initialization and instrumented methods on a fresh client."""
+
+    def __new__(cls, *args, **kwargs):
+        # SDK 1.0.228 reconfigures a process singleton on every construction.
+        # A nested or concurrent search could change the host and credentials
+        # before this request is signed. Keep the SDK singleton untouched.
+        return object.__new__(cls)
+
+    def __init__(self, *args, **kwargs):
+        try:
+            super().__init__(*args, **kwargs)
+        except BaseException:
+            # The SDK opens a session before its initialization ping.
+            _close_search_session(self)
+            raise
 
 
 def _viking_cloud_provider() -> str:
@@ -226,8 +255,6 @@ class VikingDBKnowledgeBackend(BaseKnowledgebaseBackend):
     schema: str = "https"
 
     tos_config: TOSConfig | NormalTOSConfig = Field(default_factory=TOSConfig)
-
-    _viking_sdk_client = None
 
     def model_post_init(self, __context: Any) -> None:
         self.api_key = _clean_api_key(self.api_key) or _viking_api_key_from_env()
@@ -713,15 +740,22 @@ class VikingDBKnowledgeBackend(BaseKnowledgebaseBackend):
             }
             if query_param is not None:
                 body["query_param"] = query_param
-            response = self._do_request(
-                body=self._with_resource_id(body),
-                path="/api/knowledge/collection/search_knowledge",
-                method="POST",
-                auth_mode="api_key",
-            )
-            if response.get("code") not in (0, None):
-                raise ValueError(f"Error during knowledge search: {response}")
-            response = response.get("data", response)
+            body = self._with_resource_id(body)
+            with viking_search(self.index, query, top_k, sdk=False) as observation:
+                response = self._do_request(
+                    body=body,
+                    path=_SEARCH_PATH,
+                    method="POST",
+                    auth_mode="api_key",
+                )
+                observation.match_outcome(response)
+                if response.get("code") not in (0, None):
+                    observation.error_type = (
+                        observation.error_type or "VikingBusinessError"
+                    )
+                    raise ValueError(f"Error during knowledge search: {response}")
+                response = response.get("data", response)
+                observation.response = response
         else:
             ak, sk, sts_token = self._get_ak_sk_sts()
             logger.info(
@@ -729,7 +763,7 @@ class VikingDBKnowledgeBackend(BaseKnowledgebaseBackend):
                 f"collection={self.index}, project={self.volcengine_project}"
             )
 
-            self._viking_sdk_client = VikingKnowledgeBaseService(
+            client = VikingKnowledgeBaseService(
                 host=self.host,
                 ak=ak,
                 sk=sk,
@@ -737,20 +771,40 @@ class VikingDBKnowledgeBackend(BaseKnowledgebaseBackend):
                 scheme=self.schema,
             )
 
-            response = self._viking_sdk_client.search_knowledge(
-                collection_name=self.index,
-                project=self.volcengine_project,
-                query=query,
-                limit=top_k,
-                query_param=query_param,
-                post_processing=post_precessing,
-                resource_id=self.resource_id or None,
-            )
+            try:
+                with viking_search(self.index, query, top_k, sdk=True) as observation:
+                    # On HTTP 200, volcengine 1.0.228 reads data without checking
+                    # or returning the top-level code. A nonzero code with data={}
+                    # would look like zero matches. Rely on SDK exceptions here
+                    # because an empty result_list alone cannot establish failure.
+                    response = client.search_knowledge(
+                        collection_name=self.index,
+                        project=self.volcengine_project,
+                        query=query,
+                        limit=top_k,
+                        query_param=query_param,
+                        post_processing=post_precessing,
+                        resource_id=self.resource_id or None,
+                    )
+                    observation.response = response
+            finally:
+                _close_search_session(client)
 
         logger.debug(
             f"Search knowledge {self.index} using project {self.volcengine_project} original response: {response}"
         )
 
+        try:
+            entries = self._parse_search_entries(response)
+        except Exception as exc:
+            if observation.error_type:
+                record_retrieval_error(exc, observation.error_type)
+            raise
+        if observation.error_type:
+            record_retrieval_error(entries, observation.error_type)
+        return entries
+
+    def _parse_search_entries(self, response: dict) -> list[KnowledgebaseEntry]:
         entries = []
         if not response.get("result_list", []):
             logger.warning(
@@ -766,6 +820,19 @@ class VikingDBKnowledgeBackend(BaseKnowledgebaseBackend):
                 metadata = {}
                 for meta in doc_meta_list:
                     metadata[meta["field_name"]] = meta["field_value"]
+
+                point_id = result.get("point_id")
+                if isinstance(point_id, str) and point_id.strip():
+                    # An invalid supplemental ID must not break model_dump_json().
+                    try:
+                        point_id.encode("utf-8")
+                    except UnicodeEncodeError:
+                        pass
+                    else:
+                        metadata.setdefault("id", point_id)
+                score = result.get("score")
+                if _is_score(score):
+                    metadata.setdefault("score", score)
 
                 entries.append(
                     KnowledgebaseEntry(
@@ -851,11 +918,21 @@ class VikingDBKnowledgeBackend(BaseKnowledgebaseBackend):
                 headers=request.headers,
                 data=request.body,
             )
-        if not response.ok:
-            logger.error(
-                f"VikingDBKnowledgeBackend error during request: {response.json()}"
-            )
-        return response.json()
+        if response.ok:
+            return response.json()
+
+        # An override can retry or return cached data. Only propagate this
+        # status if it hands back the failed response or its parsing exception.
+        try:
+            payload = response.json()
+        except Exception as exc:
+            if path == _SEARCH_PATH:
+                record_retrieval_error(exc, str(response.status_code))
+            raise
+        if path == _SEARCH_PATH:
+            record_retrieval_error(payload, str(response.status_code))
+        logger.error(f"VikingDBKnowledgeBackend error during request: {payload}")
+        return payload
 
     def _with_resource_id(self, body: dict) -> dict:
         if self.resource_id:

@@ -12,7 +12,18 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
+import sys
+
 from pydantic import BaseModel
+
+
+def _is_score(value: object) -> bool:
+    """Accept finite JSON numbers representable as a double, excluding booleans."""
+    return (
+        isinstance(value, (int, float))
+        and not isinstance(value, bool)
+        and -sys.float_info.max <= value <= sys.float_info.max
+    )
 
 
 class KnowledgebaseEntry(BaseModel):
@@ -21,5 +32,6 @@ class KnowledgebaseEntry(BaseModel):
     # The main content of the knowledgebase entry.
     content: str
 
-    # Optional metadata associated with the entry.
+    # Backends may supply a hit identifier (id) and a relevance score (score).
+    # User-provided keys take precedence over backend defaults.
     metadata: dict | None = None
