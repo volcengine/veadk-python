@@ -34,7 +34,7 @@ agent = Agent(tools=[web_search])
 Once registered, the agent decides on its own — based on user input and its instruction — whether to call the tool. The framework executes it automatically when called.
 
 <Callout type="warn">
-Built-in tools depend on Volcengine services. Enable the corresponding service and configure authentication (AK/SK, API keys — see each tool's "Environment variables" notes) before use. See [Configuration](/en/docs/references/configuration).
+Some built-in tools depend on Volcengine services. Enable the corresponding service and configure authentication (AK/SK, API keys — see each tool's "Environment variables" notes) before use. See [Configuration](/en/docs/references/configuration).
 </Callout>
 
 ## Tool overview
@@ -45,6 +45,7 @@ Built-in tools depend on Volcengine services. Enable the corresponding service a
 | `web_scraper` | Aggregated search (invite-only), code [here](https://github.com/volcengine/mcp-server/tree/main/server) | `from veadk.tools.builtin_tools.web_scraper import web_scraper` |
 | `vesearch` | Search via the [web-aware Q&A Agent](https://www.volcengine.com/docs/85508/1512748) | `from veadk.tools.builtin_tools.vesearch import vesearch` |
 | `link_reader` | Read and parse the content of web links | `from veadk.tools.builtin_tools.link_reader import link_reader` |
+| `context_search` | Context.dev web search with query-relevant Highlights | `from veadk.tools.builtin_tools.context_search import context_search` |
 | `web_fetch` | Fetch a web page / PDF over HTTP and extract readable content (plain HTTP, no credentials) | `from veadk.tools.builtin_tools.web_fetch import web_fetch` |
 | `image_generate` | [Generate images](https://www.volcengine.com/docs/82379/1541523) from text | `from veadk.tools.builtin_tools.image_generate import image_generate` |
 | `image_edit` | [Edit images](https://www.volcengine.com/docs/82379/1541523) (image-to-image) | `from veadk.tools.builtin_tools.image_edit import image_edit` |
@@ -211,6 +212,19 @@ if __name__ == "__main__":
 Environment variables:
 
 - `MODEL_AGENT_API_KEY`: API key for the agent's reasoning model
+
+## Context.dev search (context_search)
+
+`context_search` is an optional web search tool. Set `CONTEXT_DEV_API_KEY` in the server environment, then register the tool:
+
+```python
+from veadk import Agent
+from veadk.tools.builtin_tools.context_search import context_search
+
+agent = Agent(tools=[context_search])
+```
+
+The tool returns up to five results with titles, URLs and query-relevant Highlights. When a result has no Highlights, `content_source="description"` identifies its description. Queries must contain 1–500 characters. Context API usage requires your own account and credits; the agent's model configuration is separate. The Studio tool channel exposes the same optional tool as **Context.dev**. Existing tools and defaults are unchanged.
 
 ## Web fetch (web_fetch)
 
