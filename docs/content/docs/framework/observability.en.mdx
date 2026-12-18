@@ -31,18 +31,57 @@ The full retrieval span and duration metric use the same `veadk.knowledge.backen
 
 For Viking searches, the `retrieval` span sets `gen_ai.provider.name` from the backend's `cloud_provider` configuration (`volcengine` or `byteplus`), normalizing `volces` to `volcengine`. VeADK omits the attribute when it cannot identify the provider. This attribute is not a metric dimension.
 
-VeADK records HTTP requests that use an API key and SDK requests with no active probe. When an SDK probe is active, VeADK takes over client instrumentation and suppresses the probe for that call only when both conditions hold.
+### Viking SDK probe
+
+VeADK records HTTP requests that use an API key and SDK requests with no active probe. When an SDK probe is active, VeADK takes over client instrumentation only when both conditions hold.
 
 - The probe lists `suppress_viking_knowledge_instrumentation` in `supported_suppression_keys`.
-- Both global OpenTelemetry providers, `TracerProvider` and `MeterProvider`, are configured with non-no-op implementations. The standard Python SDK `MeterProvider` needs at least one `MetricReader`.
+- The global OpenTelemetry `TracerProvider` and `MeterProvider` supply a working tracer and client duration histogram. The Python SDK's `MeterProvider` and its subclasses require at least one `MetricReader`.
 
-You can upgrade VeADK and the probe in either order. If either condition is unmet or VeADK encounters an exception starting the client span, the active probe continues to record SDK client data according to its own settings, and VeADK records the full retrieval. Normal trace sampling decisions do not affect ownership. If the probe has separate providers, VeADK sends client data to the destinations configured on the global providers once it takes over.
+You can upgrade VeADK and the probe in either order. If either condition is unmet or VeADK fails to initialize the histogram or start the client span, the active probe continues to collect SDK client data according to its settings. After takeover, VeADK uses the global providers and records duration even when the trace is unsampled.
 
-When a Viking API key request or Context Search request encounters an HTTP error, a retrieval that propagates the same result or exception is marked as failed even if the response lacks a business error code. VeADK records `error.type` on the duration metric and omits the result count and content. After a successful retry or fallback, the full retrieval reflects the final outcome. The failed Viking attempt remains visible in its own client span and metric. Search return values and exception behavior stay unchanged.
+VeADK suppresses the probe for the duration of the SDK call it takes over. Each nested search through VeADK checks eligibility independently. Suppression set by the caller before the outermost search remains in effect. During takeover, setting the same boolean flag again cannot identify a different source of suppression. To disable all automatic instrumentation for an inner call, wrap it in OpenTelemetry’s `suppress_instrumentation()`. A nested call made directly to the SDK in the same context inherits the outer suppression flag and may have no separate client telemetry.
 
-VeADK records durations through the global OpenTelemetry `MeterProvider`. Of these two metrics, only the client duration recorded by VeADK carries `instrumentation_source=veadk`.
+### Retrieval results and errors
 
-For each hit, Viking fills missing keys in the result's `metadata` with the matched chunk's `point_id` as `id` and the original retrieval score as `score`, including zero. It adds only available values and preserves user-defined keys.
+When a Viking API key or Context Search request encounters an HTTP error, a retrieval that forwards the original failed result or exception records the HTTP status code as `error.type` and omits the result count and content. If response parsing subsequently fails, VeADK retains the known HTTP error code and re-raises the original parsing exception. After a successful retry or a fallback that supplies hits, the full retrieval reflects the final result. The failed Viking attempt remains visible in its own client span and metric.
+
+With AK/SK or IAM authentication, `search_knowledge` in the `volcengine` SDK 1.0.228 reads only `data` from an HTTP 200 response and discards the top-level `code`. If the service returns a nonzero code and an empty `data` object without triggering an SDK exception, both layers may report zero hits for a failed request.
+
+If a custom backend delegates a search to a `ThreadPoolExecutor`, copy the context for each submission. For example, after `from contextvars import copy_context`, use `pool.submit(copy_context().run, inner_kb.search, query).result()`. Otherwise, the outer retrieval may lose the HTTP error status from the worker thread.
+
+### Removing collection names from metrics
+
+VeADK records durations through the global OpenTelemetry `MeterProvider`. Only client durations recorded by VeADK carry `instrumentation_source=veadk`.
+
+Even when no span is exported or `OBSERVABILITY_OPENTELEMETRY_TRACE_CONTENT=false`, `knowledge.client.operation.duration` can export the raw collection name in `gen_ai.knowledge.collection`. If names contain tenant or customer identifiers, configure filtering on each `MeterProvider` that records this metric, including any separate provider used by the probe.
+
+Pass your `MetricReader` when creating the Python SDK `MeterProvider`. This example uses a `View` to select the dimensions to keep. Filtered attributes can still appear in exemplars, so the example also disables all exemplars for that provider. Apply the filter to every matching `View`. These settings do not affect spans.
+
+```python
+from opentelemetry.sdk.metrics import AlwaysOffExemplarFilter, MeterProvider
+from opentelemetry.sdk.metrics.view import View
+
+
+def create_meter_provider(reader):
+    view = View(
+        instrument_name="knowledge.client.operation.duration",
+        attribute_keys={
+            "gen_ai.operation.name",
+            "gen_ai.operation.type",
+            "gen_ai.system",
+            "error.type",
+            "instrumentation_source",
+        },
+    )
+    return MeterProvider(
+        metric_readers=[reader], views=[view], exemplar_filter=AlwaysOffExemplarFilter()
+    )
+```
+
+### Hit metadata and content capture
+
+For each hit, Viking fills missing keys in the result's `metadata` with the matched chunk's `point_id` as `id` and the original retrieval score as `score`, including zero. Viking skips a `point_id` that cannot be encoded as UTF-8 and preserves the hit content and existing metadata. User-defined keys take precedence.
 
 By default, VeADK captures content on both spans. Each span previews up to the first 20 hits and 1,024 characters of the query. Identifiers longer than 256 characters are omitted. The preview limits do not affect the full result count in `veadk.retrieval.result_count`. Search results are independent of content capture settings and preview limits.
 

@@ -16,6 +16,7 @@ import asyncio
 import json
 import os
 import re
+from contextvars import ContextVar
 from pathlib import Path
 from typing import Any, Literal
 
@@ -36,15 +37,18 @@ from veadk.configs.database_configs import NormalTOSConfig, TOSConfig
 from veadk.integrations.ve_tos.ve_tos import VeTOS
 from veadk.knowledgebase.backends.base_backend import BaseKnowledgebaseBackend
 from veadk.knowledgebase.entry import KnowledgebaseEntry, _is_score
-from veadk.knowledgebase.telemetry import (
-    SearchObservation,
-    record_retrieval_error,
-    viking_search,
-)
+from veadk.knowledgebase.telemetry import record_retrieval_error, viking_search
 from veadk.utils.logger import get_logger
 from veadk.utils.misc import formatted_timestamp, getenv
 
 logger = get_logger(__name__)
+
+_SEARCH_PATH = "/api/knowledge/collection/search_knowledge"
+# Keep the transport override signature intact. Only the status, never a
+# request or response, can be inherited by work spawned during the call.
+_SEARCH_HTTP_ERROR: ContextVar[str | None] = ContextVar(
+    "viking_search_http_error", default=None
+)
 
 
 def _viking_cloud_provider() -> str:
@@ -720,13 +724,17 @@ class VikingDBKnowledgeBackend(BaseKnowledgebaseBackend):
                 body["query_param"] = query_param
             body = self._with_resource_id(body)
             with viking_search(self.index, query, top_k, sdk=False) as observation:
-                response = self._do_request(
-                    body=body,
-                    path="/api/knowledge/collection/search_knowledge",
-                    method="POST",
-                    auth_mode="api_key",
-                    search_observation=observation,
-                )
+                token = _SEARCH_HTTP_ERROR.set("")
+                try:
+                    response = self._do_request(
+                        body=body,
+                        path=_SEARCH_PATH,
+                        method="POST",
+                        auth_mode="api_key",
+                    )
+                finally:
+                    observation.error_type = _SEARCH_HTTP_ERROR.get() or None
+                    _SEARCH_HTTP_ERROR.reset(token)
                 if response.get("code") not in (0, None):
                     observation.error_type = (
                         observation.error_type or "VikingBusinessError"
@@ -769,6 +777,17 @@ class VikingDBKnowledgeBackend(BaseKnowledgebaseBackend):
             f"Search knowledge {self.index} using project {self.volcengine_project} original response: {response}"
         )
 
+        try:
+            entries = self._parse_search_entries(response)
+        except Exception as exc:
+            if observation.error_type:
+                record_retrieval_error(exc, observation.error_type)
+            raise
+        if observation.error_type:
+            record_retrieval_error(entries, observation.error_type)
+        return entries
+
+    def _parse_search_entries(self, response: dict) -> list[KnowledgebaseEntry]:
         entries = []
         if not response.get("result_list", []):
             logger.warning(
@@ -787,7 +806,13 @@ class VikingDBKnowledgeBackend(BaseKnowledgebaseBackend):
 
                 point_id = result.get("point_id")
                 if isinstance(point_id, str) and point_id.strip():
-                    metadata.setdefault("id", point_id)
+                    # An invalid supplemental ID must not break model_dump_json().
+                    try:
+                        point_id.encode("utf-8")
+                    except UnicodeEncodeError:
+                        pass
+                    else:
+                        metadata.setdefault("id", point_id)
                 score = result.get("score")
                 if _is_score(score):
                     metadata.setdefault("score", score)
@@ -798,8 +823,6 @@ class VikingDBKnowledgeBackend(BaseKnowledgebaseBackend):
                     )
                 )
 
-        if observation.error_type:
-            record_retrieval_error(entries, observation.error_type)
         return entries
 
     def _set_service_info(self) -> VeIAMCredential:
@@ -838,8 +861,6 @@ class VikingDBKnowledgeBackend(BaseKnowledgebaseBackend):
         path: str,
         method: Literal["GET", "POST", "PUT", "DELETE"] = "POST",
         auth_mode: Literal["ak_sk", "api_key"] = "ak_sk",
-        *,
-        search_observation: SearchObservation | None = None,
     ) -> dict:
         full_path = f"{self.base_url}{path}"
 
@@ -880,9 +901,9 @@ class VikingDBKnowledgeBackend(BaseKnowledgebaseBackend):
                 headers=request.headers,
                 data=request.body,
             )
+        if path == _SEARCH_PATH and _SEARCH_HTTP_ERROR.get() is not None:
+            _SEARCH_HTTP_ERROR.set("" if response.ok else str(response.status_code))
         if not response.ok:
-            if search_observation is not None:
-                search_observation.error_type = str(response.status_code)
             logger.error(
                 f"VikingDBKnowledgeBackend error during request: {response.json()}"
             )

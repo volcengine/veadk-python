@@ -19,9 +19,10 @@ from __future__ import annotations
 import json
 import sys
 import time
-from contextlib import nullcontext, suppress
-from dataclasses import dataclass, field
+from contextlib import suppress
+from dataclasses import dataclass
 from functools import lru_cache
+from threading import Lock
 
 from opentelemetry import context, metrics, trace
 from opentelemetry.instrumentation.utils import is_instrumentation_enabled
@@ -35,6 +36,7 @@ from veadk.version import VERSION
 
 _SCOPE = "veadk.knowledgebase"
 _RETRIEVAL = context.create_key("veadk.knowledge.retrieval")
+_VIKING_OWNER = context.create_key("veadk.knowledge.viking_owner")
 _SUPPRESS_VIKING = "suppress_viking_knowledge_instrumentation"
 _CLIENT = "knowledge_search_knowledge"
 _CONTENT_LIMIT = 1024
@@ -66,13 +68,6 @@ def _probe_support() -> bool | None:
             (trace.ProxyTracerProvider, trace.NoOpTracerProvider),
         ):
             return False
-        provider = metrics.get_meter_provider()
-        if isinstance(provider, (_ProxyMeterProvider, metrics.NoOpMeterProvider)):
-            return False
-        # Auto-configuration can install a real SDK provider with no readers.
-        # The public MeterProvider API has no reader discovery method.
-        if type(provider) is SDKMeterProvider:
-            return bool(provider._sdk_config.metric_readers)
         return True
     except Exception:
         # A broken capability check must not turn into a second SDK measurement.
@@ -102,6 +97,25 @@ def _histogram(provider: metrics.MeterProvider, client: bool) -> metrics.Histogr
     if type(provider).__hash__ is object.__hash__:
         return _cached_histogram(provider, client)
     return _create_histogram(provider, client)
+
+
+def _takeover_histogram() -> metrics.Histogram | None:
+    provider = metrics.get_meter_provider()
+    if isinstance(provider, (_ProxyMeterProvider, metrics.NoOpMeterProvider)):
+        return None
+    # Auto-configuration can install a real SDK provider with no readers.
+    # The public MeterProvider API has no reader discovery method.
+    if (
+        isinstance(provider, SDKMeterProvider)
+        and not provider._sdk_config.metric_readers
+    ):
+        return None
+    histogram = _histogram(provider, True)
+    if isinstance(histogram, metrics.NoOpHistogram) or not callable(
+        getattr(histogram, "record", None)
+    ):
+        return None
+    return histogram
 
 
 def _safe_text(value: str) -> str:
@@ -159,12 +173,47 @@ def _viking_hit(hit: dict) -> dict:
     return summary
 
 
+class _RetrievalFailures:
+    """Shared by copied contexts only for the lifetime of one retrieval."""
+
+    def __init__(self):
+        self._lock = Lock()
+        self._items: list[tuple[object, tuple | None, str]] | None = []
+
+    def add(self, outcome: object, error_type: str) -> None:
+        with self._lock:
+            if self._items is not None:
+                # Keep references, not just IDs. A backend may extend a failed
+                # list in place with hits from a successful fallback.
+                hits = tuple(outcome) if type(outcome) is list else None
+                self._items.append((outcome, hits, error_type))
+
+    def match(self, outcome: object) -> str | None:
+        with self._lock:
+            for failed, hits, error in self._items or ():
+                if failed is outcome and (
+                    hits is None
+                    or (
+                        isinstance(failed, list)
+                        and len(hits) == len(failed)
+                        and all(a is b for a, b in zip(hits, failed))
+                    )
+                ):
+                    return error
+        return None
+
+    def close(self) -> None:
+        # A task may retain this object and attempt to write after scope exit.
+        with self._lock:
+            self._items = None
+
+
 def record_retrieval_error(outcome: object, error_type: str) -> None:
-    """Associate an HTTP failure with the actual return value or exception."""
+    """Associate a failure with the actual return value or exception."""
     with suppress(Exception):
         failures = context.get_value(_RETRIEVAL)
         if failures is not None:
-            failures.append((outcome, error_type))
+            failures.add(outcome, error_type)
 
 
 @dataclass
@@ -172,16 +221,11 @@ class SearchObservation:
     entries: list[KnowledgebaseEntry] | None = None
     response: dict | None = None
     error_type: str | None = None
-
-    failures: list[tuple[object, str]] = field(default_factory=list, repr=False)
+    failures: _RetrievalFailures | None = None
 
     def match_outcome(self, outcome: object) -> None:
-        # A retry or fallback can return another, equally empty list. Only an
-        # exact pass-through should inherit a failed attempt's status.
-        for failed, error_type in self.failures:
-            if failed is outcome:
-                self.error_type = error_type
-                break
+        if self.failures is not None:
+            self.error_type = self.failures.match(outcome) or self.error_type
 
     def record_content(self, span: trace.Span, query: str, top_k: int) -> None:
         if self.error_type or not span.is_recording() or not should_trace_content():
@@ -219,40 +263,71 @@ class _SearchScope:
     query: str
     top_k: int
     backend: object | None = None
-    suppress_probe: bool = False
+    sdk: bool = False
+
+    def _set_probe_flag(self, value: bool) -> None:
+        ctx = context.set_value(_VIKING_OWNER, value)
+        token = context.attach(context.set_value(_SUPPRESS_VIKING, value, ctx))
+        if token is None:
+            raise RuntimeError("Could not set Viking suppression")
+        self.tokens.append(token)
 
     def __enter__(self) -> SearchObservation:
         self.observation = SearchObservation()
         self.span = trace.INVALID_SPAN
-        self.token = self.probe_token = None
+        self.tokens = []
+        self.histogram = None
         self.enabled = False
         try:
-            if not is_instrumentation_enabled():
-                return self.observation
-            if self.suppress_probe:
-                # If attachment fails the active probe still owns both signals.
-                self.probe_token = context.attach(
-                    context.set_value(_SUPPRESS_VIKING, True)
+            enabled = is_instrumentation_enabled()
+            # Even a suppressed nested KnowledgeBase normalizes its results
+            # into a fresh list. Forward status without emitting either signal.
+            if self.backend is not None and (
+                enabled or context.get_value(_RETRIEVAL) is not None
+            ):
+                self.observation.failures = _RetrievalFailures()
+                self.tokens.append(
+                    context.attach(
+                        context.set_value(_RETRIEVAL, self.observation.failures)
+                    )
                 )
-                if self.probe_token is None:
+            if not enabled:
+                return self.observation
+            # Temporarily undo only our own outer takeover. If this inner
+            # request cannot take over, its probe must see an unsuppressed call.
+            if self.sdk and context.get_value(_VIKING_OWNER):
+                self._set_probe_flag(False)
+            support = _probe_support() if self.sdk else None
+            if support is False:
+                return self.observation
+            if support:
+                self.histogram = _takeover_histogram()
+                if self.histogram is None:
                     return self.observation
         except Exception:
             return self.observation
-        self.enabled = True
 
         self.labels["gen_ai.operation.name"] = self.name
         self.start = time.time_ns()
         self.tick = time.perf_counter_ns()
         attributes = self.labels.copy()
         if self.backend is not None:
+            if _valid_top_k(self.top_k):
+                attributes["gen_ai.retrieval.top_k"] = self.top_k
             with suppress(Exception):
                 provider = getattr(self.backend, "cloud_provider", None)
                 if isinstance(provider, str) and provider.strip():
                     attributes["gen_ai.provider.name"] = normalize_cloud_provider(
                         provider
                     )
+        prior_tokens = len(self.tokens)
         try:
-            self.span = trace.get_tracer(_SCOPE, VERSION).start_span(
+            tracer = trace.get_tracer(_SCOPE, VERSION)
+            if support:
+                if isinstance(tracer, trace.NoOpTracer):
+                    return self.observation
+                self._set_probe_flag(True)
+            self.span = tracer.start_span(
                 self.name,
                 kind=trace.SpanKind.CLIENT
                 if self.name == _CLIENT
@@ -260,38 +335,40 @@ class _SearchScope:
                 attributes=attributes,
                 start_time=self.start,
             )
-        except Exception:
-            # Revoke takeover before the SDK runs. A sampling decision, unlike
-            # an exception, still returns a span and must keep ownership.
-            if self.probe_token is not None:
-                self.enabled = False
-                with suppress(Exception):
-                    context.detach(self.probe_token)
-                return self.observation
-        # Failure reporting for metrics must work even when span creation fails.
-        with suppress(Exception):
-            ctx = context.get_current()
-            if self.backend is not None:
-                ctx = context.set_value(_RETRIEVAL, self.observation.failures, ctx)
-            # A no-op tracer can return a non-recording copy of a live parent.
-            # Propagate unsampled children that have their own span ID.
-            if self.span is not trace.INVALID_SPAN and (
-                self.span.is_recording()
-                or self.span.get_span_context()
-                != trace.get_current_span(ctx).get_span_context()
+            span_context = self.span.get_span_context()
+            # A real unsampled child still has its own valid span context.
+            if (
+                span_context.is_valid
+                and span_context != trace.get_current_span().get_span_context()
             ):
-                ctx = trace.set_span_in_context(self.span, ctx)
-            self.token = context.attach(ctx)
+                with suppress(Exception):
+                    self.tokens.append(
+                        context.attach(trace.set_span_in_context(self.span))
+                    )
+            elif support:
+                raise RuntimeError("No client span context")
+            else:
+                self.span = trace.INVALID_SPAN
+        except Exception:
+            if support:
+                # Release our own flag before the SDK runs. An outer takeover
+                # remains suspended until this nested call returns.
+                if len(self.tokens) > prior_tokens:
+                    with suppress(Exception):
+                        context.detach(self.tokens.pop())
+                return self.observation
+        self.enabled = True
         return self.observation
 
     def __exit__(self, exc_type, exc, tb) -> None:
-        if not self.enabled:
-            return
-        elapsed = time.perf_counter_ns() - self.tick
+        elapsed = time.perf_counter_ns() - self.tick if self.enabled else 0
+        observation = self.observation
         try:
-            observation = self.observation
             if exc_type is not None:
                 observation.match_outcome(exc)
+            if not self.enabled:
+                return
+            if exc_type is not None:
                 observation.error_type = observation.error_type or exc_type.__qualname__
             if observation.error_type:
                 self.labels["error.type"] = observation.error_type
@@ -299,32 +376,33 @@ class _SearchScope:
                     self.span.set_attribute("error.type", observation.error_type)
                     self.span.set_status(trace.StatusCode.ERROR)
             with suppress(Exception):
-                if self.backend is not None:
-                    if _valid_top_k(self.top_k):
-                        self.span.set_attribute("gen_ai.retrieval.top_k", self.top_k)
-                    if not observation.error_type and observation.entries is not None:
-                        self.span.set_attribute(
-                            "veadk.retrieval.result_count", len(observation.entries)
-                        )
+                if not observation.error_type and observation.entries is not None:
+                    self.span.set_attribute(
+                        "veadk.retrieval.result_count", len(observation.entries)
+                    )
                 observation.record_content(self.span, self.query, self.top_k)
             # Record while this span is current so exemplars link to the measured call.
             with suppress(Exception):
-                _histogram(metrics.get_meter_provider(), self.name == _CLIENT).record(
-                    elapsed / 1e9, self.labels
-                )
+                histogram = self.histogram
+                if histogram is None:
+                    histogram = _histogram(
+                        metrics.get_meter_provider(), self.name == _CLIENT
+                    )
+                histogram.record(elapsed / 1e9, self.labels)
         finally:
-            self.observation.failures.clear()
-            for token in (self.token, self.probe_token):
-                if token is not None:
-                    with suppress(Exception):
-                        context.detach(token)
+            if observation.failures is not None:
+                observation.failures.close()
+            for token in reversed(self.tokens):
+                with suppress(Exception):
+                    context.detach(token)
             # Forward the exact outcome to an enclosing retrieval after detaching
             # this scope. KnowledgeBase.search normalizes hits into a new list.
             outcome = exc if exc is not None else self.observation.entries
             if self.observation.error_type and outcome is not None:
                 record_retrieval_error(outcome, self.observation.error_type)
-            with suppress(Exception):
-                self.span.end(end_time=self.start + elapsed)
+            if self.enabled:
+                with suppress(Exception):
+                    self.span.end(end_time=self.start + elapsed)
 
 
 # Classify directly supplied built-ins without importing optional dependencies.
@@ -353,9 +431,6 @@ def retrieval(backend: object, instance: object, query: str, top_k: int):
 
 
 def viking_search(collection: str, query: str, top_k: int, *, sdk: bool):
-    support = _probe_support() if sdk else None
-    if support is False:
-        return nullcontext(SearchObservation())
     return _SearchScope(
         _CLIENT,
         {
@@ -366,5 +441,5 @@ def viking_search(collection: str, query: str, top_k: int, *, sdk: bool):
         },
         query,
         top_k,
-        suppress_probe=support is True,
+        sdk=sdk,
     )
