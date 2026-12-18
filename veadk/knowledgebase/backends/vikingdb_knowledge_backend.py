@@ -35,7 +35,8 @@ from veadk.auth.veauth.utils import (
 from veadk.configs.database_configs import NormalTOSConfig, TOSConfig
 from veadk.integrations.ve_tos.ve_tos import VeTOS
 from veadk.knowledgebase.backends.base_backend import BaseKnowledgebaseBackend
-from veadk.knowledgebase.entry import KnowledgebaseEntry
+from veadk.knowledgebase.entry import KnowledgebaseEntry, _is_score
+from veadk.knowledgebase.telemetry import SearchObservation, viking_search
 from veadk.utils.logger import get_logger
 from veadk.utils.misc import formatted_timestamp, getenv
 
@@ -713,15 +714,22 @@ class VikingDBKnowledgeBackend(BaseKnowledgebaseBackend):
             }
             if query_param is not None:
                 body["query_param"] = query_param
-            response = self._do_request(
-                body=self._with_resource_id(body),
-                path="/api/knowledge/collection/search_knowledge",
-                method="POST",
-                auth_mode="api_key",
-            )
-            if response.get("code") not in (0, None):
-                raise ValueError(f"Error during knowledge search: {response}")
-            response = response.get("data", response)
+            body = self._with_resource_id(body)
+            with viking_search(self.index, query, top_k, sdk=False) as observation:
+                response = self._do_request(
+                    body=body,
+                    path="/api/knowledge/collection/search_knowledge",
+                    method="POST",
+                    auth_mode="api_key",
+                    search_observation=observation,
+                )
+                if response.get("code") not in (0, None):
+                    observation.error_type = (
+                        observation.error_type or "VikingBusinessError"
+                    )
+                    raise ValueError(f"Error during knowledge search: {response}")
+                response = response.get("data", response)
+                observation.response = response
         else:
             ak, sk, sts_token = self._get_ak_sk_sts()
             logger.info(
@@ -737,15 +745,17 @@ class VikingDBKnowledgeBackend(BaseKnowledgebaseBackend):
                 scheme=self.schema,
             )
 
-            response = self._viking_sdk_client.search_knowledge(
-                collection_name=self.index,
-                project=self.volcengine_project,
-                query=query,
-                limit=top_k,
-                query_param=query_param,
-                post_processing=post_precessing,
-                resource_id=self.resource_id or None,
-            )
+            with viking_search(self.index, query, top_k, sdk=True) as observation:
+                response = self._viking_sdk_client.search_knowledge(
+                    collection_name=self.index,
+                    project=self.volcengine_project,
+                    query=query,
+                    limit=top_k,
+                    query_param=query_param,
+                    post_processing=post_precessing,
+                    resource_id=self.resource_id or None,
+                )
+                observation.response = response
 
         logger.debug(
             f"Search knowledge {self.index} using project {self.volcengine_project} original response: {response}"
@@ -766,6 +776,13 @@ class VikingDBKnowledgeBackend(BaseKnowledgebaseBackend):
                 metadata = {}
                 for meta in doc_meta_list:
                     metadata[meta["field_name"]] = meta["field_value"]
+
+                point_id = result.get("point_id")
+                if isinstance(point_id, str) and point_id.strip():
+                    metadata.setdefault("id", point_id)
+                score = result.get("score")
+                if _is_score(score):
+                    metadata.setdefault("score", score)
 
                 entries.append(
                     KnowledgebaseEntry(
@@ -811,6 +828,8 @@ class VikingDBKnowledgeBackend(BaseKnowledgebaseBackend):
         path: str,
         method: Literal["GET", "POST", "PUT", "DELETE"] = "POST",
         auth_mode: Literal["ak_sk", "api_key"] = "ak_sk",
+        *,
+        search_observation: SearchObservation | None = None,
     ) -> dict:
         full_path = f"{self.base_url}{path}"
 
@@ -852,6 +871,8 @@ class VikingDBKnowledgeBackend(BaseKnowledgebaseBackend):
                 data=request.body,
             )
         if not response.ok:
+            if search_observation is not None:
+                search_observation.record_http_error(self, response.status_code)
             logger.error(
                 f"VikingDBKnowledgeBackend error during request: {response.json()}"
             )

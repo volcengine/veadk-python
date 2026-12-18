@@ -18,6 +18,43 @@ When tracing is enabled and the model returns a response ID, VeADK records its o
 
 If no provider response ID is available, the attribute is omitted. VeADK does not substitute HTTP request IDs, SDK-generated IDs, tool call IDs, or previous response IDs. Failed attempts retain their IDs on their own `model_request` spans; retries and fallbacks report the ID of the delivered response on `call_llm`.
 
+## Knowledge Base Retrieval
+
+With tracing enabled, each call to `KnowledgeBase.search` records the full retrieval. Viking knowledge bases also report individual client requests. Both durations use seconds. The full retrieval includes client time, so adding the two would double-count it.
+
+| Scope | Span name and kind | Duration metric |
+| --- | --- | --- |
+| Full retrieval across any backend | `retrieval` (`INTERNAL`) | `gen_ai.retrieval.duration` |
+| One Viking search request | `knowledge_search_knowledge` (`CLIENT`) | `knowledge.client.operation.duration` |
+
+For Viking searches, the `retrieval` span sets `gen_ai.provider.name` from the backend's `cloud_provider` configuration (`volcengine` or `byteplus`). VeADK omits the attribute when it cannot identify the provider. This attribute is not a metric dimension.
+
+VeADK records HTTP requests that use an API key and SDK requests with no active probe. When an SDK probe is active, VeADK takes over client instrumentation and suppresses the probe for that call only when both conditions hold.
+
+- The probe lists `suppress_viking_knowledge_instrumentation` in `supported_suppression_keys`.
+- Both global OpenTelemetry providers, `TracerProvider` and `MeterProvider`, are configured with non-no-op implementations. Trace sampling decisions do not affect ownership.
+
+You can upgrade VeADK and the probe in either order. Until both conditions hold, the active probe continues to record SDK client data according to its own settings, and VeADK records the full retrieval. If the probe has separate providers, VeADK sends client data to the destinations configured on the global providers once it takes over.
+
+When a Viking HTTP request fails, even without a business error code in the response, VeADK marks both spans as failed, records `error.type` on the duration metrics, and omits the result count and content. Search return values and exception behavior stay unchanged.
+
+VeADK records durations through the global OpenTelemetry `MeterProvider`. Of these two metrics, only the client duration recorded by VeADK carries `instrumentation_source=veadk`.
+
+For each hit, Viking fills missing keys in the result's `metadata` with the matched chunk's `point_id` as `id` and the original retrieval score as `score`, including zero. It adds only available values and preserves user-defined keys.
+
+By default, VeADK captures content on both spans. Each span previews up to the first 20 hits and 1,024 characters of the query. Identifiers longer than 256 characters are omitted. The preview limits do not affect the full result count in `veadk.retrieval.result_count`. Search results are independent of content capture settings and preview limits.
+
+| Span | Content attribute | Recorded value |
+| --- | --- | --- |
+| Full retrieval | `gen_ai.retrieval.query.text` | Query text |
+| Full retrieval | `gen_ai.retrieval.documents` | A JSON array string. The combined `content` across all hits is limited to 1,024 characters. The only metadata fields captured are a nonempty string `id` and a finite numeric `score`. Missing or invalid fields are omitted. |
+| Viking client | `veadk.knowledge.viking.request` | A JSON string containing `query` and `limit` |
+| Viking client | `veadk.knowledge.viking.response` | A JSON string whose `result_list` includes only the available `point_id`, `doc_id`, `chunk_id`, `score`, and `rerank_score` fields. It omits the matched text. |
+
+The OpenTelemetry SDK applies its attribute length limit after serialization. A low `OTEL_SPAN_ATTRIBUTE_VALUE_LENGTH_LIMIT` or `OTEL_ATTRIBUTE_VALUE_LENGTH_LIMIT` can truncate the JSON string and make it invalid.
+
+Disabling content capture in the probe does not affect VeADK. To disable content capture in VeADK, set `observability.opentelemetry.trace_content` (environment variable `OBSERVABILITY_OPENTELEMETRY_TRACE_CONTENT`) to `false`. Setting `override_enable_content_tracing=true` in the current context still enables capture for that call. Tool tracing behavior stays the same.
+
 ## Supported Platforms
 
 Through different data exporters, VeADK reports tracing data to multiple Volcengine and third-party platforms:

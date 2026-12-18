@@ -21,6 +21,7 @@ from pydantic import BaseModel, Field
 
 from veadk.knowledgebase.backends.base_backend import BaseKnowledgebaseBackend
 from veadk.knowledgebase.entry import KnowledgebaseEntry
+from veadk.knowledgebase.telemetry import retrieval
 from veadk.knowledgebase.types import KnowledgebaseProfile
 from veadk.utils.logger import get_logger
 
@@ -266,20 +267,22 @@ class KnowledgeBase(BaseModel):
         """Search knowledge from knowledgebase"""
         top_k = top_k if top_k != 0 else self.top_k
 
-        _entries = self._backend.search(query=query, top_k=top_k, **kwargs)
+        with retrieval(self.backend, self._backend, query, top_k) as observation:
+            _entries = self._backend.search(query=query, top_k=top_k, **kwargs)
 
-        entries = []
-        for entry in _entries:
-            if isinstance(entry, KnowledgebaseEntry):
-                entries.append(entry)
-            elif isinstance(entry, str):
-                entries.append(KnowledgebaseEntry(content=entry))
-            else:
-                logger.error(
-                    f"Unsupported entry type from backend search method: {type(entry)} with {entry}. Expected `KnowledgebaseEntry` or `str`. Skip for this entry."
-                )
+            entries = []
+            for entry in _entries:
+                if isinstance(entry, KnowledgebaseEntry):
+                    entries.append(entry)
+                elif isinstance(entry, str):
+                    entries.append(KnowledgebaseEntry(content=entry))
+                else:
+                    logger.error(
+                        f"Unsupported entry type from backend search method: {type(entry)} with {entry}. Expected `KnowledgebaseEntry` or `str`. Skip for this entry."
+                    )
 
-        return entries
+            observation.entries = entries
+            return entries
 
     def close(self) -> None:
         """Release backend resources when the backend exposes a close hook."""
