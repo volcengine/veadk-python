@@ -75,14 +75,21 @@ def _assert_public_host(host: str) -> None:
         infos = socket.getaddrinfo(host, None)
     except socket.gaierror as e:
         raise _WebFetchError(f"DNS resolution failed for {host!r}: {e}")
+    if not infos:
+        raise _WebFetchError(f"DNS resolution returned no addresses for {host!r}")
     for info in infos:
         addr = info[4][0]
+        if isinstance(addr, str) and "%" in addr:
+            addr = addr.split("%", 1)[0]
         try:
             ip = ipaddress.ip_address(addr)
-        except ValueError:
-            continue
+        except ValueError as e:
+            raise _WebFetchError(
+                f"Invalid resolved address for host {host!r}: {addr!r}"
+            ) from e
         if (
-            ip.is_private
+            not ip.is_global
+            or ip.is_private
             or ip.is_loopback
             or ip.is_link_local
             or ip.is_reserved
