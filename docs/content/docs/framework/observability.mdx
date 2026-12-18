@@ -44,6 +44,8 @@ VeADK 在接管的 SDK 调用期间抑制探针。通过 VeADK 嵌套发起的�
 
 ### 检索结果与错误
 
+VeADK 为每次 Viking SDK 检索创建独立客户端，避免嵌套或并发查询相互覆盖端点和凭证。使用 API Key 时，每次调用 `_do_request` 记录一次客户端耗时。如果自定义传输在该方法内重试或使用缓存，客户端和完整检索按最终返回的结果或抛出的异常记录状态。内部的 HTTP 尝试不会产生额外的 Viking 客户端记录。
+
 Viking API Key 请求或 Context Search 请求发生 HTTP 错误时，若完整检索原样返回失败结果或抛出原异常，VeADK 会将 HTTP 状态码记为 `error.type`，并省略命中数和正文。即使随后解析响应失败，VeADK 也会保留已知的 HTTP 错误码，并原样抛出解析异常。重试成功或用备用结果补回命中时，完整检索按最终结果记录。失败的 Viking 请求仍保留在对应的客户端 span 和指标中。
 
 使用 AK/SK 或 IAM 时，`volcengine` SDK 1.0.228 的 `search_knowledge` 只从 HTTP 200 响应中提取 `data`，丢弃顶层 `code`。若服务返回非零业务码和空的 `data` 对象且 SDK 未抛异常，客户端和完整检索都可能将业务失败记为零命中。

@@ -44,6 +44,8 @@ VeADK suppresses the probe for the duration of the SDK call it takes over. Each 
 
 ### Retrieval results and errors
 
+VeADK uses a separate client for each Viking SDK search so nested or concurrent queries cannot overwrite each other’s endpoint or credentials. For API key searches, VeADK records one client duration per `_do_request` call. If a custom transport retries or uses a cache within that method, the client and retrieval report the final result or exception. Individual HTTP attempts inside the method do not produce additional Viking client records.
+
 When a Viking API key or Context Search request encounters an HTTP error, a retrieval that forwards the original failed result or exception records the HTTP status code as `error.type` and omits the result count and content. If response parsing subsequently fails, VeADK retains the known HTTP error code and re-raises the original parsing exception. After a successful retry or a fallback that supplies hits, the full retrieval reflects the final result. The failed Viking attempt remains visible in its own client span and metric.
 
 With AK/SK or IAM authentication, `search_knowledge` in the `volcengine` SDK 1.0.228 reads only `data` from an HTTP 200 response and discards the top-level `code`. If the service returns a nonzero code and an empty `data` object without triggering an SDK exception, both layers may report zero hits for a failed request.

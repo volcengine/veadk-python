@@ -173,31 +173,40 @@ def _viking_hit(hit: dict) -> dict:
     return summary
 
 
-class _RetrievalFailures:
-    """Shared by copied contexts only for the lifetime of one retrieval."""
+def _outcome_snapshot(outcome: object) -> tuple:
+    """Keep references to detect in-place fallbacks without comparing user data."""
+    if type(outcome) is list:
+        return tuple(outcome)
+    if type(outcome) is dict:
+        # Viking API key transports can return a bare or wrapped result.
+        data = outcome.get("data", outcome)
+        hits = data.get("result_list") if type(data) is dict else None
+        return (outcome.get("code"), data, hits) + (
+            tuple(hits) if type(hits) is list else ()
+        )
+    return ()
+
+
+class _SearchFailures:
+    """Shared by copied contexts for one retrieval or HTTP transport call."""
 
     def __init__(self):
         self._lock = Lock()
-        self._items: list[tuple[object, tuple | None, str]] | None = []
+        self._items: list[tuple[object, tuple, str]] | None = []
 
     def add(self, outcome: object, error_type: str) -> None:
         with self._lock:
             if self._items is not None:
-                # Keep references, not just IDs. A backend may extend a failed
-                # list in place with hits from a successful fallback.
-                hits = tuple(outcome) if type(outcome) is list else None
-                self._items.append((outcome, hits, error_type))
+                self._items.append((outcome, _outcome_snapshot(outcome), error_type))
 
     def match(self, outcome: object) -> str | None:
         with self._lock:
-            for failed, hits, error in self._items or ():
-                if failed is outcome and (
-                    hits is None
-                    or (
-                        isinstance(failed, list)
-                        and len(hits) == len(failed)
-                        and all(a is b for a, b in zip(hits, failed))
-                    )
+            for failed, before, error in self._items or ():
+                if failed is not outcome:
+                    continue
+                after = _outcome_snapshot(outcome)
+                if len(before) == len(after) and all(
+                    a is b for a, b in zip(before, after)
                 ):
                     return error
         return None
@@ -221,7 +230,7 @@ class SearchObservation:
     entries: list[KnowledgebaseEntry] | None = None
     response: dict | None = None
     error_type: str | None = None
-    failures: _RetrievalFailures | None = None
+    failures: _SearchFailures | None = None
 
     def match_outcome(self, outcome: object) -> None:
         if self.failures is not None:
@@ -280,12 +289,12 @@ class _SearchScope:
         self.enabled = False
         try:
             enabled = is_instrumentation_enabled()
-            # Even a suppressed nested KnowledgeBase normalizes its results
-            # into a fresh list. Forward status without emitting either signal.
-            if self.backend is not None and (
-                enabled or context.get_value(_RETRIEVAL) is not None
-            ):
-                self.observation.failures = _RetrievalFailures()
+            # Logical retrievals and API key transports each match the
+            # outcome handed back by their own wrapped call. Copied contexts
+            # share this short-lived collector, including in worker threads.
+            # Suppressed inner calls still forward status to an outer scope.
+            if not self.sdk and (enabled or context.get_value(_RETRIEVAL) is not None):
+                self.observation.failures = _SearchFailures()
                 self.tokens.append(
                     context.attach(
                         context.set_value(_RETRIEVAL, self.observation.failures)

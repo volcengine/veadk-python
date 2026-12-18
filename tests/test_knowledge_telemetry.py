@@ -43,6 +43,7 @@ RETRIEVAL_DURATION = "gen_ai.retrieval.duration"
 
 @pytest.fixture
 def telemetry(monkeypatch):
+    monkeypatch.delenv("OTEL_SDK_DISABLED", raising=False)
     exporter = InMemorySpanExporter()
     tracer_provider = TracerProvider(
         sampler=ALWAYS_ON,
@@ -336,6 +337,84 @@ def test_api_key_preserves_transport_override(telemetry, disabled):
     knowledge = KnowledgeBase(backend=LegacyTransport(index="test", api_key="test"))
     with suppress_instrumentation() if disabled else nullcontext():
         assert knowledge.search("question")[0].content == "question"
+
+
+@pytest.mark.parametrize(
+    "mode,error_type",
+    [
+        ("thread", "503"),
+        ("timeout", "Timeout"),
+        ("cache", None),
+        ("cache_in_place", None),
+        ("invalid_json", "503"),
+    ],
+)
+def test_http_status_follows_final_transport_outcome(
+    monkeypatch, telemetry, mode, error_type
+):
+    from concurrent.futures import ThreadPoolExecutor
+    from contextvars import copy_context
+
+    spans, points = telemetry
+    timeout = viking.requests.Timeout("retry")
+    invalid_json = viking.requests.exceptions.JSONDecodeError("invalid", "<html>", 0)
+
+    def decode():
+        if mode == "invalid_json":
+            raise invalid_json
+        if mode == "cache_in_place":
+            return {"data": {"result_list": []}}
+        return {"message": "gateway"}
+
+    response = SimpleNamespace(ok=False, status_code=503, json=decode)
+    monkeypatch.setattr(viking.requests, "request", lambda **kwargs: response)
+
+    class LegacyTransport(viking.VikingDBKnowledgeBackend):
+        def _do_request(self, body, path, method="POST", auth_mode="ak_sk"):
+            request = super()._do_request
+            args = (body, path, method, auth_mode)
+            if mode == "thread":
+                with ThreadPoolExecutor(max_workers=1) as pool:
+                    return pool.submit(copy_context().run, request, *args).result()
+            result = request(*args)
+            if mode == "timeout":
+                raise timeout
+            if mode == "cache_in_place":
+                result["data"]["result_list"].append({"content": "cached"})
+                return result
+            return {"data": {"result_list": [{"content": "cached"}]}}
+
+    knowledge = KnowledgeBase(backend=LegacyTransport(index="test", api_key="test"))
+    error = {"timeout": timeout, "invalid_json": invalid_json}.get(mode)
+    if error is not None:
+        with pytest.raises(type(error)) as caught:
+            knowledge.search("q")
+        assert caught.value is error
+    else:
+        hits = knowledge.search("q")
+        assert [hit.content for hit in hits] == (
+            ["cached"] if mode.startswith("cache") else []
+        )
+
+    client, retrieval = spans()
+    assert [client.name, retrieval.name] == [CLIENT, "retrieval"]
+    for span in (client, retrieval):
+        assert span.attributes.get("error.type") == error_type
+        assert (span.status.status_code == trace.StatusCode.ERROR) == (
+            error_type is not None
+        )
+    if error_type is None:
+        assert retrieval.attributes["veadk.retrieval.result_count"] == 1
+    else:
+        assert "veadk.retrieval.result_count" not in retrieval.attributes
+        assert "gen_ai.retrieval.query.text" not in retrieval.attributes
+        assert "veadk.knowledge.viking.request" not in client.attributes
+    assert {
+        name: (p.count, p.attributes.get("error.type")) for name, p in points().items()
+    } == {
+        CLIENT_DURATION: (1, error_type),
+        RETRIEVAL_DURATION: (1, error_type),
+    }
 
 
 def test_http_status_survives_invalid_hit_metadata(monkeypatch, telemetry):
@@ -1151,6 +1230,103 @@ def test_unhashable_meter_provider_records_both_durations(monkeypatch, telemetry
         CLIENT_DURATION: 1,
         RETRIEVAL_DURATION: 1,
     }
+
+
+@pytest.mark.parametrize("threaded", [False, True])
+def test_sdk_routes_each_search_to_its_own_endpoint(monkeypatch, telemetry, threaded):
+    from concurrent.futures import ThreadPoolExecutor
+    from urllib.parse import urlsplit
+
+    from opentelemetry.sdk.trace import SpanProcessor
+    from requests import Response, Session
+
+    monkeypatch.delenv("HOME", raising=False)
+    sent = []
+    closed = []
+    original_close = Session.close
+
+    def send(session, request, **kwargs):
+        # Exercise the real SDK initialization, signing and URL construction.
+        url = urlsplit(request.url)
+        if url.path.endswith("/search_knowledge"):
+            name = json.loads(request.body)["query"]
+            signed = (
+                f"sample-{name}/" in request.headers["Authorization"]
+                and request.headers.get("X-Security-Token") == f"session-{name}"
+            )
+            sent.append((name, url.hostname, request.headers["Host"], signed))
+        response = Response()
+        response.status_code = 200
+        response._content = b'{"code":0,"data":{"result_list":[]}}'
+        return response
+
+    def close(session):
+        closed.append(session)
+        original_close(session)
+
+    def knowledge(name):
+        return KnowledgeBase(
+            backend="viking",
+            backend_config=dict(
+                index=name,
+                host=f"{name}.invalid",
+                api_key=None,
+                volcengine_access_key=f"sample-{name}",
+                volcengine_secret_key="sample",
+                session_token=f"session-{name}",
+            ),
+        )
+
+    monkeypatch.setattr(Session, "send", send)
+    monkeypatch.setattr(Session, "close", close)
+    outer, inner = knowledge("outer"), knowledge("inner")
+
+    class ReentrantProcessor(SpanProcessor):
+        def on_start(self, span, parent_context=None):
+            if (
+                span.name != CLIENT
+                or span.attributes.get("gen_ai.knowledge.collection") != "outer"
+            ):
+                return
+            if threaded:
+                with ThreadPoolExecutor(max_workers=1) as pool:
+                    pool.submit(inner.search, "inner").result()
+            else:
+                inner.search("inner")
+
+    trace.get_tracer_provider().add_span_processor(ReentrantProcessor())
+    assert outer.search("outer") == []
+    assert sent == [
+        ("inner", "inner.invalid", "inner.invalid", True),
+        ("outer", "outer.invalid", "outer.invalid", True),
+    ]
+    assert len(set(closed)) == 2
+
+
+@pytest.mark.parametrize("fail_ping", [True, False])
+def test_sdk_session_is_closed_on_failure(monkeypatch, telemetry, fail_ping):
+    from requests import Response, Session
+    from volcengine.viking_knowledgebase.exception import VikingKnowledgeBaseException
+
+    monkeypatch.delenv("HOME", raising=False)
+    sessions = set()
+    closed = set()
+
+    def send(session, request, **kwargs):
+        sessions.add(session)
+        response = Response()
+        response.status_code = 503 if fail_ping or request.method == "POST" else 200
+        response._content = b'{"code":42,"message":"unavailable"}'
+        return response
+
+    monkeypatch.setattr(Session, "send", send)
+    monkeypatch.setattr(Session, "close", lambda session: closed.add(session))
+    knowledge = kb()
+    knowledge._backend.host = "failure.invalid"
+    knowledge._backend.session_token = ""
+    with pytest.raises(VikingKnowledgeBaseException):
+        knowledge.search("q")
+    assert len(sessions) == 1 and sessions == closed
 
 
 @pytest.mark.parametrize("mode", ["success", "start_failure", "external"])
