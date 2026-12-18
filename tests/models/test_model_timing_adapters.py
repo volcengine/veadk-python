@@ -110,9 +110,10 @@ async def test_default_litellm_adapter_records_before_adk_aggregation(
     if stream:
         assert attempt.attributes[ttft] >= 0
         assert attempt.start_time + attempt.attributes[ttft] * 1e9 <= attempt.end_time
-    # Timing data stays on the attempt span; the additive protocol response ID
-    # is the only attribute the owner span may receive.
-    assert set(owner.attributes) <= {RESPONSE_ID_ATTRIBUTE}
+        assert owner.attributes[ttft] == attempt.attributes[ttft]
+    else:
+        assert ttft not in owner.attributes
+    assert set(owner.attributes) <= {RESPONSE_ID_ATTRIBUTE, ttft}
     assert not owner.events
     assert (
         len([s for s in exporter.get_finished_spans() if s.name == "model_request"])
@@ -184,7 +185,18 @@ async def test_litellm_request_failure_does_not_leak_span(monkeypatch, spans):
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize(
-    "mode", ["text", "tool_call", "empty", "close", "error", "non_streaming"]
+    "mode",
+    [
+        "text",
+        "tool_call",
+        "empty",
+        "close",
+        "error",
+        "non_streaming",
+        "response.failed",
+        "response.incomplete",
+        "stream_error",
+    ],
 )
 async def test_ark_raw_events_and_terminal_paths(monkeypatch, spans, mode):
     tracer, exporter = spans
@@ -211,6 +223,8 @@ async def test_ark_raw_events_and_terminal_paths(monkeypatch, spans, mode):
                 content_index=0,
                 delta="hello",
             )
+            if mode in {"response.failed", "response.incomplete", "stream_error"}:
+                yield NS(type="error" if mode == "stream_error" else mode)
         finally:
             closed.append(True)
 
@@ -263,10 +277,12 @@ async def test_ark_raw_events_and_terminal_paths(monkeypatch, spans, mode):
         else "observed"
     )
     assert attempt.attributes["gen_ai.request.stream"] is (mode != "non_streaming")
-    assert (
-        "gen_ai.chat_completions.streaming_time_to_first_token" in attempt.attributes
-    ) is (status == "observed")
-    assert not owner.attributes
+    ttft = "gen_ai.chat_completions.streaming_time_to_first_token"
+    assert (ttft in attempt.attributes) is (status == "observed")
+    if mode in {"text", "tool_call"}:
+        assert owner.attributes == {ttft: attempt.attributes[ttft]}
+    else:
+        assert not owner.attributes
     assert not owner.events
     assert attempt.status.status_code is (
         StatusCode.ERROR if mode == "error" else StatusCode.UNSET
@@ -376,7 +392,9 @@ async def test_veadk_retry_exports_distinct_sdk_attempts(monkeypatch, spans):
     assert ttft not in attempts[0].attributes
     assert attempts[1].status.status_code is StatusCode.UNSET
     assert ttft in attempts[1].attributes
-    assert set(owner.attributes) <= {RESPONSE_ID_ATTRIBUTE}
+    assert owner.attributes[ttft] == attempts[1].attributes[ttft]
+    assert set(owner.attributes) <= {RESPONSE_ID_ATTRIBUTE, ttft}
+    assert all("gen_ai.span.kind" not in s.attributes for s in attempts)
     assert all(s.parent.span_id == owner.context.span_id for s in attempts)
     assert all(
         not any(

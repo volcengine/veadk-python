@@ -37,6 +37,7 @@ from veadk.utils.misc import safe_json_serialize
 logger = get_logger(__name__)
 
 _LLM_REQUEST_EVENTS_RECORDED_ATTR = "_veadk_llm_request_events_recorded"
+_LLM_USAGE_RECORDED_ATTR = "_veadk_llm_usage_recorded"
 
 
 def _upload_call_llm_metrics(
@@ -103,7 +104,7 @@ def _set_agent_input_attribute(
     if not should_trace_content():
         return
 
-    event_names = [event.name for event in span.events]
+    event_names = [event.name for event in getattr(span, "events", ())]
     if "gen_ai.user.message" in event_names:
         return
 
@@ -210,10 +211,40 @@ def _set_agent_output_attribute(span: Span, llm_response: LlmResponse) -> None:
                 span.add_event(
                     "gen_ai.choice",
                     {
-                        f"message.parts.{idx}.type": "text",
+                        f"message.parts.{idx}.type": "reasoning"
+                        if getattr(part, "thought", False)
+                        else "text",
                         f"message.parts.{idx}.text": part.text,
                     },
                 )
+
+
+def _accumulate_invocation_usage(
+    invocation: Span, model: Span, response: LlmResponse
+) -> None:
+    """Count each reported token category once per completed model call."""
+    usage = response.usage_metadata
+    if usage is None or getattr(response, "partial", False):
+        return
+    recorded = getattr(model, _LLM_USAGE_RECORDED_ATTR, set())
+    attributes = getattr(invocation, "attributes", None)
+    if attributes is None:
+        return
+    for key, count in (
+        ("gen_ai.usage.input_tokens", getattr(usage, "prompt_token_count", None)),
+        ("gen_ai.usage.output_tokens", getattr(usage, "candidates_token_count", None)),
+        ("gen_ai.usage.total_tokens", getattr(usage, "total_token_count", None)),
+    ):
+        if type(count) is not int or count < 0 or key in recorded:
+            continue
+        previous = attributes.get(key, 0)
+        invocation.set_attribute(
+            key, (previous if type(previous) is int else 0) + count
+        )
+        # A provider can send zero before reporting the final count.
+        if count:
+            recorded.add(key)
+    setattr(model, _LLM_USAGE_RECORDED_ATTR, recorded)
 
 
 def set_common_attributes_on_model_span(
@@ -245,7 +276,7 @@ def set_common_attributes_on_model_span(
         invocation_span: Span = get_value("invocation_span_instance")  # type: ignore
         agent_run_span: Span = get_value("agent_run_span_instance")  # type: ignore
 
-        if invocation_span and invocation_span.name.startswith(
+        if getattr(invocation_span, "name", "").startswith(
             ("invocation", "invoke_workflow")
         ):
             _set_agent_input_attribute(invocation_span, invocation_context)
@@ -254,30 +285,10 @@ def set_common_attributes_on_model_span(
                 value = attr_extractor(**kwargs)
                 invocation_span.set_attribute(attr_name, value)
 
-            # Calculate the token usage for the whole invocation span
-            current_step_token_usage = (
-                llm_response.usage_metadata.total_token_count
-                if llm_response.usage_metadata
-                and llm_response.usage_metadata.total_token_count
-                else 0
-            )
-            prev_total_token_usage = (
-                invocation_span.attributes["gen_ai.usage.total_tokens"]
-                if invocation_span.attributes
-                else 0
-            )
-            accumulated_total_token_usage = (
-                current_step_token_usage + int(prev_total_token_usage)  # type: ignore
-            )  # we can ignore this warning, cause we manually set the attribute to int before
-            invocation_span.set_attribute(
-                # record input/output token usage?
-                "gen_ai.usage.total_tokens",
-                accumulated_total_token_usage,
-            )
+            _accumulate_invocation_usage(invocation_span, current_span, llm_response)
 
-        if agent_run_span and (
-            agent_run_span.name.startswith("agent_run")
-            or agent_run_span.name.startswith("invoke_agent")
+        if getattr(agent_run_span, "name", "").startswith(
+            ("agent_run", "invoke_agent")
         ):
             _set_agent_input_attribute(agent_run_span, invocation_context)
             _set_agent_output_attribute(agent_run_span, llm_response)
@@ -478,6 +489,7 @@ def _record_llm_span(
         event_id=event_id,
         llm_request=llm_request,
         llm_response=llm_response,
+        span_attributes=getattr(span, "attributes", None),
     )
 
     for attr_name, attr_extractor in llm_attributes_mapping.items():

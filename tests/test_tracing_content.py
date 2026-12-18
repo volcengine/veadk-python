@@ -14,7 +14,11 @@
 
 import json
 from dataclasses import dataclass
+from enum import Enum
 
+import pytest
+from google.adk.models.llm_response import LlmResponse
+from google.genai import types
 from opentelemetry import context as context_api
 from opentelemetry.sdk import trace as trace_sdk
 
@@ -161,9 +165,154 @@ def test_trace_call_llm_records_content_by_default(monkeypatch):
         assert span.attributes["gen_ai.request.model"] == "test-model"
         assert span.attributes["gen_ai.prompt.0.content"] == "user secret"
         assert span.attributes["gen_ai.completion.0.content"] == "assistant secret"
+        assert "gen_ai.completion.0.type" not in span.attributes
         assert "gen_ai.system.message" in _event_names(span)
         assert "gen_ai.user.message" in _event_names(span)
         assert "gen_ai.choice" in _event_names(span)
+
+
+@pytest.mark.parametrize(
+    ("reason", "expected"),
+    [(types.FinishReason.STOP, "stop"), (types.FinishReason.MAX_TOKENS, "max_tokens")],
+)
+def test_trace_call_llm_records_response_metadata(monkeypatch, reason, expected):
+    monkeypatch.setenv("OBSERVABILITY_OPENTELEMETRY_TRACE_CONTENT", "false")
+    with _start_test_span("call_llm") as span:
+        telemetry.trace_call_llm(
+            _FakeInvocationContext(),
+            "event-id",
+            _FakeLlmRequest(),
+            LlmResponse(model_version="routed-model", finish_reason=reason),
+        )
+
+        assert span.attributes["gen_ai.request.model"] == "test-model"
+        assert span.attributes["gen_ai.response.model"] == "routed-model"
+        assert span.attributes["gen_ai.response.finish_reasons"] == (expected,)
+        assert span.attributes["gen_ai.response.finish_reason"] == expected
+        assert span.attributes["gen_ai.response.stop_reason"] == expected
+
+
+@pytest.mark.parametrize("reason", [None, types.FinishReason.FINISH_REASON_UNSPECIFIED])
+def test_trace_call_llm_omits_unreported_reasons(reason):
+    with _start_test_span("call_llm") as span:
+        telemetry.trace_call_llm(
+            _FakeInvocationContext(),
+            "event-id",
+            _FakeLlmRequest(),
+            LlmResponse(finish_reason=reason),
+        )
+
+        assert span.attributes["gen_ai.response.model"] == "test-model"
+        assert "gen_ai.response.finish_reasons" not in span.attributes
+        assert "gen_ai.response.finish_reason" not in span.attributes
+        assert "gen_ai.response.stop_reason" not in span.attributes
+
+
+def test_trace_call_llm_preserves_response_metadata_across_chunks():
+    with _start_test_span("call_llm") as span:
+        for response in (
+            LlmResponse(partial=True),
+            LlmResponse(partial=True, model_version="routed-model"),
+            LlmResponse(finish_reason=types.FinishReason.STOP),
+            LlmResponse(usage_metadata=types.GenerateContentResponseUsageMetadata()),
+        ):
+            telemetry.trace_call_llm(
+                _FakeInvocationContext(), "event-id", _FakeLlmRequest(), response
+            )
+
+        assert span.attributes["gen_ai.response.model"] == "routed-model"
+        assert span.attributes["gen_ai.response.finish_reasons"] == ("stop",)
+
+
+def test_invocation_usage_counts_each_model_span_once():
+    usage = types.GenerateContentResponseUsageMetadata(
+        prompt_token_count=3, candidates_token_count=2, total_token_count=5
+    )
+    with _start_test_span("invocation") as root:
+        root.set_attribute("session.id", "session")
+        token = context_api.attach(
+            context_api.set_value("invocation_span_instance", root)
+        )
+        try:
+            for _ in range(2):
+                with _start_test_span("call_llm") as model:
+                    for partial in (True, False, False):
+                        telemetry.trace_call_llm(
+                            _FakeInvocationContext(),
+                            "event-id",
+                            _FakeLlmRequest(),
+                            LlmResponse(partial=partial, usage_metadata=usage),
+                        )
+                        assert model.attributes["gen_ai.session.id"] == "session"
+            assert root.attributes["gen_ai.usage.input_tokens"] == 6
+            assert root.attributes["gen_ai.usage.output_tokens"] == 4
+            assert root.attributes["gen_ai.usage.total_tokens"] == 10
+        finally:
+            context_api.detach(token)
+
+
+@pytest.mark.parametrize("config", [None, types.GenerateContentConfig()])
+def test_missing_system_instruction_has_no_placeholder(config):
+    request = _FakeLlmRequest()
+    request.config = config
+    with _start_test_span("call_llm") as span:
+        telemetry.trace_call_llm(
+            _FakeInvocationContext(), "event", request, LlmResponse()
+        )
+        assert "gen_ai.system_instructions" not in span.attributes
+        assert "gen_ai.system.message" not in _event_names(span)
+        assert span.attributes["gen_ai.prompt.0.content"] == "user secret"
+
+
+def test_system_event_and_inline_image_keep_existing_fields():
+    request = _FakeLlmRequest()
+    url = "https://example.org/chart.png"
+    request.contents = [
+        types.UserContent(
+            parts=[
+                types.Part(
+                    inline_data=types.Blob(
+                        data=b"abc", mime_type="image/png", display_name=url
+                    )
+                )
+            ]
+        )
+    ]
+    with _start_test_span("call_llm") as span:
+        telemetry.trace_call_llm(
+            _FakeInvocationContext(), "event", request, _FakeLlmResponse()
+        )
+        events = {event.name: event.attributes for event in span.events}
+        assert events["gen_ai.system.message"]["content"] == "system secret"
+        assert "gen_ai.system_instructions" not in span.attributes
+        assert events["gen_ai.user.message"]["parts.0.image_url.url"] == url
+        assert span.attributes["gen_ai.prompt.0.type"] == "image_url"
+        assert span.attributes["gen_ai.prompt.0.image_url.name"] == "chart.png"
+
+
+def test_reasoning_is_distinct_from_answers_and_tool_calls():
+    request = _FakeLlmRequest()
+    thought = types.Part(text="plan", thought=True)
+    request.contents = [types.ModelContent(parts=[thought, types.Part(text="answer")])]
+    response = LlmResponse(
+        content=types.ModelContent(
+            parts=[thought, types.Part.from_function_call(name="lookup", args={})]
+        )
+    )
+    with _start_test_span("call_llm") as span:
+        telemetry.trace_call_llm(_FakeInvocationContext(), "event", request, response)
+        events = {event.name: event.attributes for event in span.events}
+        assert span.attributes["gen_ai.prompt.0.type"] == "reasoning"
+        assert span.attributes["gen_ai.completion.0.type"] == "reasoning"
+        assert span.attributes["gen_ai.completion.0.content"] == "plan"
+        assert (
+            span.attributes["gen_ai.completion.1.tool_calls.0.function.name"]
+            == "lookup"
+        )
+        assert events["gen_ai.assistant.message"]["parts.0.type"] == "reasoning"
+        assert events["gen_ai.assistant.message"]["parts.1.type"] == "text"
+        assert events["gen_ai.choice"]["message.parts.0.type"] == "reasoning"
+        assert events["gen_ai.choice"]["message.tool_calls.0.function.name"] == "lookup"
 
 
 def test_trace_call_llm_records_request_events_once_per_span(monkeypatch):
@@ -181,6 +330,115 @@ def test_trace_call_llm_records_request_events_once_per_span(monkeypatch):
         assert _event_count(span, "gen_ai.system.message") == 1
         assert _event_count(span, "gen_ai.user.message") == 1
         assert _event_count(span, "gen_ai.choice") == 2
+
+
+def test_non_recording_parents_do_not_drop_model_attributes():
+    parent = telemetry.trace.INVALID_SPAN
+    ctx = context_api.set_value("invocation_span_instance", parent)
+    token = context_api.attach(
+        context_api.set_value("agent_run_span_instance", parent, ctx)
+    )
+    try:
+        with _start_test_span("call_llm") as span:
+            telemetry.trace_call_llm(
+                _FakeInvocationContext(), "event", _FakeLlmRequest(), _FakeLlmResponse()
+            )
+            assert span.attributes["gen_ai.session.id"] == "session"
+    finally:
+        context_api.detach(token)
+
+
+def test_invocation_usage_allows_zero_to_be_corrected_once():
+    with _start_test_span("invocation") as root, _start_test_span("call_llm") as model:
+        root.set_attribute("gen_ai.usage.total_tokens", True)
+        for count in (0, 5, 5):
+            usage = types.GenerateContentResponseUsageMetadata(
+                prompt_token_count=3, candidates_token_count=0, total_token_count=count
+            )
+            telemetry._accumulate_invocation_usage(
+                root, model, LlmResponse(usage_metadata=usage)
+            )
+        assert root.attributes["gen_ai.usage.input_tokens"] == 3
+        assert root.attributes["gen_ai.usage.output_tokens"] == 0
+        assert root.attributes["gen_ai.usage.total_tokens"] == 5
+
+
+def test_finish_reason_accepts_enum_with_string_value():
+    class Reason(Enum):
+        STOP = "STOP"
+
+    response = _FakeLlmResponse()
+    response.finish_reason = Reason.STOP
+    with _start_test_span("call_llm") as span:
+        telemetry.trace_call_llm(
+            _FakeInvocationContext(), "event", _FakeLlmRequest(), response
+        )
+        assert span.attributes["gen_ai.response.finish_reasons"] == ("stop",)
+
+
+@pytest.mark.parametrize("partial", [True, False])
+def test_answer_replacing_a_thought_does_not_inherit_its_type(partial):
+    context, request = _FakeInvocationContext(), _FakeLlmRequest()
+    thought = LlmResponse(
+        content=types.ModelContent(parts=[types.Part(text="plan", thought=True)]),
+        partial=True,
+    )
+    answer = LlmResponse(
+        content=types.ModelContent(parts=[types.Part(text="42")]), partial=partial
+    )
+    with _start_test_span("call_llm") as span:
+        telemetry.trace_call_llm(context, "event", request, thought, span)
+        assert span.attributes["gen_ai.completion.0.type"] == "reasoning"
+        telemetry.trace_call_llm(context, "event", request, answer, span)
+        assert span.attributes["gen_ai.completion.0.content"] == "42"
+        assert span.attributes["gen_ai.completion.0.type"] == "text"
+
+
+@pytest.mark.parametrize("partial", [True, False])
+def test_tool_call_replaces_only_the_thought_at_the_same_index(partial):
+    context, request = _FakeInvocationContext(), _FakeLlmRequest()
+    thought = types.Part(text="plan", thought=True)
+    tool = types.Part.from_function_call(name="lookup", args={"city": "Oslo"})
+    with _start_test_span("call_llm") as span:
+        for parts, is_partial in (([thought], True), ([tool], partial)):
+            response = LlmResponse(
+                content=types.ModelContent(parts=parts), partial=is_partial
+            )
+            telemetry.trace_call_llm(context, "event", request, response, span)
+
+        attrs = span.attributes
+        assert "gen_ai.completion.0.type" not in attrs
+        assert "gen_ai.completion.0.content" not in attrs
+        assert attrs["gen_ai.completion.0.tool_calls.0.type"] == "function"
+        assert attrs["gen_ai.completion.0.tool_calls.0.function.name"] == "lookup"
+        choices = [event for event in span.events if event.name == "gen_ai.choice"]
+        assert choices[0].attributes["message.parts.0.type"] == "reasoning"
+        assert choices[-1].attributes["message.tool_calls.0.function.name"] == "lookup"
+
+
+def test_single_thought_is_not_a_plain_answer():
+    response = LlmResponse(
+        content=types.Content(
+            role="model", parts=[types.Part(text="plan", thought=True)]
+        )
+    )
+    with _start_test_span("call_llm") as span:
+        telemetry.trace_call_llm(
+            _FakeInvocationContext(), "event", _FakeLlmRequest(), response
+        )
+        choice = next(event for event in span.events if event.name == "gen_ai.choice")
+        assert choice.attributes["message.parts.0.type"] == "reasoning"
+        assert "message.content" not in choice.attributes
+
+
+def test_response_model_is_omitted_without_either_name():
+    request = _FakeLlmRequest()
+    request.model = None
+    with _start_test_span("call_llm") as span:
+        telemetry.trace_call_llm(
+            _FakeInvocationContext(), "event", request, LlmResponse()
+        )
+        assert "gen_ai.response.model" not in span.attributes
 
 
 def test_trace_call_llm_request_sentinel_does_not_require_system_event(monkeypatch):
@@ -441,6 +699,7 @@ def test_agent_output_serializes_reasoning_for_apmplus():
     with _start_test_span("invocation") as span:
         telemetry._set_agent_output_attribute(span, response)
 
+        assert span.events[0].attributes["message.parts.0.type"] == "reasoning"
         assert json.loads(span.attributes["gen_ai.output"]) == {
             "messages": [
                 {

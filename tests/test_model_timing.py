@@ -40,24 +40,31 @@ def spans(monkeypatch):
     provider.shutdown()
 
 
+@pytest.mark.parametrize(
+    "owner_name", ["call_llm", "generate_content", "generate_content openai/test"]
+)
 @pytest.mark.parametrize("kind", ["text", "reasoning", "tool_call"])
 def test_first_output_is_latched_without_usage(
-    monkeypatch: pytest.MonkeyPatch, spans: tuple, kind: str
+    monkeypatch: pytest.MonkeyPatch, spans: tuple, kind: str, owner_name: str
 ) -> None:
     tracer, exporter = spans
     clock = iter([100, 200, 300])
     monkeypatch.setattr(timing.time, "time_ns", lambda: next(clock))
-    with tracer.start_as_current_span("call_llm") as owner:
+    with tracer.start_as_current_span(owner_name) as owner:
         with timing.ModelTiming(streaming=True, model="openai/test") as call:
             call.observe(None)
             call.observe(kind)
             call.observe("text")
-        assert not owner.attributes
+        assert (
+            owner.attributes["gen_ai.chat_completions.streaming_time_to_first_token"]
+            == 1e-7
+        )
         assert not owner.events
     attempt = exporter.get_finished_spans()[0]
     assert attempt.parent.span_id == owner.context.span_id
     assert attempt.start_time == 100
     assert attempt.kind is SpanKind.CLIENT
+    assert "gen_ai.span.kind" not in attempt.attributes
     assert (
         attempt.attributes["gen_ai.chat_completions.streaming_time_to_first_token"]
         == 1e-7
@@ -96,11 +103,12 @@ def test_interrupted_attempt_retains_output_and_ends(
     spans: tuple, error: BaseException, error_type: str | None
 ) -> None:
     tracer, exporter = spans
-    with tracer.start_as_current_span("call_llm"):
+    with tracer.start_as_current_span("call_llm") as owner:
         with pytest.raises(type(error)):
             with timing.ModelTiming(streaming=True, model="test") as call:
                 call.observe("text")
                 raise error
+        assert not owner.attributes
     attempt = exporter.get_finished_spans()[0]
     assert attempt.end_time is not None
     assert "gen_ai.chat_completions.streaming_time_to_first_token" in attempt.attributes
@@ -108,6 +116,21 @@ def test_interrupted_attempt_retains_output_and_ends(
     assert attempt.status.status_code is (
         StatusCode.ERROR if error_type else StatusCode.UNSET
     )
+
+
+def test_broken_owner_does_not_interrupt_request_or_leave_attempt_open(
+    spans, monkeypatch
+):
+    tracer, exporter = spans
+
+    def fail(attributes):
+        raise RuntimeError("owner export failed")
+
+    with tracer.start_as_current_span("call_llm") as owner:
+        monkeypatch.setattr(owner, "set_attributes", fail)
+        with timing.ModelTiming(streaming=True, model="test") as call:
+            call.observe("text")
+    assert exporter.get_finished_spans()[0].name == "model_request"
 
 
 def test_retry_attempts_have_independent_timestamps(spans: tuple) -> None:
@@ -126,15 +149,19 @@ def test_retry_attempts_have_independent_timestamps(spans: tuple) -> None:
     assert ttft in attempts[1].attributes
     assert attempts[1].status.status_code is StatusCode.UNSET
     assert attempts[0].start_time <= attempts[1].start_time
-    assert not owner.attributes
+    assert owner.attributes[ttft] == attempts[1].attributes[ttft]
 
 
 @pytest.mark.parametrize("streaming", [True, False])
-def test_model_timing_does_not_mutate_owner(spans: tuple, streaming: bool) -> None:
+@pytest.mark.parametrize("parent_name", ["runner_request", "generate_content_cache"])
+def test_model_timing_does_not_mutate_unrelated_parent(
+    spans: tuple, streaming: bool, parent_name: str
+) -> None:
     tracer, _ = spans
-    with tracer.start_as_current_span("call_llm") as owner:
+    with tracer.start_as_current_span(parent_name) as owner:
         with timing.ModelTiming(streaming=streaming, model="test") as call:
             call.observe("text")
+            assert call.span.attributes["gen_ai.span.kind"] == "llm"
         assert not owner.attributes
         assert not owner.events
 
