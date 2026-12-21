@@ -214,6 +214,40 @@ def test_stream_records_only_the_complete_response(monkeypatch):
         assert span.attributes["gen_ai.completion.0.content"] == "Hello"
 
 
+def test_stream_records_parallel_tool_calls_in_one_choice(monkeypatch):
+    monkeypatch.setenv("OBSERVABILITY_OPENTELEMETRY_TRACE_CONTENT", "true")
+    context = _FakeInvocationContext()
+    request = _FakeLlmRequest()
+    calls = [
+        types.FunctionCall(id="a", name="weather", args={"place": "Tokyo"}),
+        types.FunctionCall(id="b", name="time", args={}),
+    ]
+    parts = [types.Part(function_call=call) for call in calls]
+    with _start_test_span("call_llm") as span:
+        for part in parts:
+            response = LlmResponse(
+                partial=True, content=types.ModelContent(parts=[part])
+            )
+            telemetry.trace_call_llm(context, "event-id", request, response)
+        final = LlmResponse(
+            partial=False,
+            content=types.ModelContent(parts=[types.Part(text="Checking"), *parts]),
+        )
+        telemetry.trace_call_llm(context, "event-id", request, final)
+
+        (choice,) = [event for event in span.events if event.name == "gen_ai.choice"]
+        assert choice.attributes["message.parts.0.text"] == "Checking"
+        for index, call in enumerate(calls):
+            prefix = f"message.tool_calls.{index}"
+            assert choice.attributes[f"{prefix}.id"] == call.id
+            assert choice.attributes[f"{prefix}.type"] == "function"
+            assert choice.attributes[f"{prefix}.function.name"] == call.name
+            assert (
+                json.loads(choice.attributes[f"{prefix}.function.arguments"])
+                == call.args
+            )
+
+
 @pytest.mark.parametrize(
     "response",
     [
@@ -221,8 +255,12 @@ def test_stream_records_only_the_complete_response(monkeypatch):
         LlmResponse(interrupted=True, content=types.ModelContent(parts=["unfinished"])),
         LlmResponse(partial=False),
         LlmResponse(error_code="unavailable", content=types.Content(parts=[])),
+        LlmResponse(content=types.ModelContent(parts=[types.Part(text="")])),
+        LlmResponse(
+            error_code="unavailable", content=types.Content(parts=[types.Part()])
+        ),
     ],
-    ids=["partial", "interrupted", "usage-only", "error"],
+    ids=["partial", "interrupted", "usage-only", "error", "empty-text", "empty-part"],
 )
 def test_incomplete_or_empty_response_keeps_input_and_usage(monkeypatch, response):
     monkeypatch.setenv("OBSERVABILITY_OPENTELEMETRY_TRACE_CONTENT", "true")
@@ -238,6 +276,30 @@ def test_incomplete_or_empty_response_keeps_input_and_usage(monkeypatch, respons
         assert _event_count(span, "gen_ai.user.message") == 1
         assert "gen_ai.choice" not in _event_names(span)
         assert not any(k.startswith("gen_ai.completion.") for k in span.attributes)
+
+
+def test_empty_or_interrupted_response_preserves_parent_tool_call(monkeypatch):
+    monkeypatch.setenv("OBSERVABILITY_OPENTELEMETRY_TRACE_CONTENT", "true")
+    tool = types.Part.from_function_call(name="lookup", args={"key": "a"})
+    with _start_test_span("invoke_agent") as span:
+        telemetry._set_agent_output_attribute(
+            span, LlmResponse(content=types.ModelContent(parts=[tool]))
+        )
+        previous = span.attributes["gen_ai.output"]
+        assert json.loads(previous)["parts"][0]["function_call"]["name"] == "lookup"
+        empty_parts = [
+            types.Part(text=""),
+            types.Part(text="", part_metadata={}),
+            types.Part(thought=True, thought_signature=b"signature"),
+        ]
+        for response in (
+            LlmResponse(partial=True, content=types.ModelContent(parts=["working"])),
+            LlmResponse(interrupted=True, content=types.ModelContent(parts=["cut"])),
+            LlmResponse(content=types.ModelContent(parts=empty_parts)),
+        ):
+            telemetry._set_agent_output_attribute(span, response)
+            assert span.attributes["gen_ai.output"] == previous
+            assert "gen_ai.choice" not in _event_names(span)
 
 
 def test_trace_call_llm_request_sentinel_does_not_require_system_event(monkeypatch):

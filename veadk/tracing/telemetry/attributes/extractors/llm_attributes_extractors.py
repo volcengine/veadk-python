@@ -670,61 +670,34 @@ def llm_gen_ai_choice(params: LLMAttributesParams) -> ExtractorResponse:
     Returns:
         ExtractorResponse: Event response containing structured choice data
     """
-    message = {}
-
-    # parse content to build a message
     content = params.llm_response.content
-    if content and content.parts:
-        message = {"message.role": content.role}
+    if not content or not content.parts:
+        return ExtractorResponse(type="event", content=None)
 
-        if len(content.parts) == 1:
-            part = content.parts[0]
-            if part.text:
+    message = {}
+    tool_index = 0
+    for idx, part in enumerate(content.parts):
+        if part.text:
+            if len(content.parts) == 1:
                 message["message.content"] = part.text
-            elif part.function_call:
-                message["message.tool_calls.0.id"] = (
-                    part.function_call.id
-                    if part.function_call.id
-                    else "<unkown_function_call_id>"
-                )
-                message["message.tool_calls.0.type"] = "function"
-                message["message.tool_calls.0.function.name"] = (
-                    part.function_call.name
-                    if part.function_call.name
-                    else "<unknown_function_name>"
-                )
-                message["message.tool_calls.0.function.arguments"] = (
-                    safe_json_serialize(part.function_call.args)
-                    if part.function_call.args
-                    else json.dumps({})
-                )
-        else:
-            for idx, part in enumerate(content.parts):
-                # parse content
-                if part.text:
-                    message[f"message.parts.{idx}.type"] = "text"
-                    message[f"message.parts.{idx}.text"] = part.text
+            else:
+                message[f"message.parts.{idx}.type"] = "text"
+                message[f"message.parts.{idx}.text"] = part.text
 
-                # parse tool_calls
-                if part.function_call:
-                    message["message.tool_calls.0.id"] = (
-                        part.function_call.id
-                        if part.function_call.id
-                        else "<unkown_function_call_id>"
-                    )
-                    message["message.tool_calls.0.type"] = "function"
-                    message["message.tool_calls.0.function.name"] = (
-                        part.function_call.name
-                        if part.function_call.name
-                        else "<unknown_function_name>"
-                    )
-                    message["message.tool_calls.0.function.arguments"] = (
-                        safe_json_serialize(part.function_call.args)
-                        if part.function_call.args
-                        else json.dumps({})
-                    )
+        # Tool calls form their own array, independent of text part indices.
+        if call := part.function_call:
+            prefix = f"message.tool_calls.{tool_index}"
+            message[f"{prefix}.id"] = call.id or "<unkown_function_call_id>"
+            message[f"{prefix}.type"] = "function"
+            message[f"{prefix}.function.name"] = call.name or "<unknown_function_name>"
+            message[f"{prefix}.function.arguments"] = safe_json_serialize(
+                call.args or {}
+            )
+            tool_index += 1
 
-    # Usage-only and error-only responses do not represent a model choice.
+    # A role by itself does not represent a model choice.
+    if message:
+        message["message.role"] = content.role
     return ExtractorResponse(type="event", content=message or None)
 
 

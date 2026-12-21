@@ -202,11 +202,19 @@ def _set_agent_output_attribute(span: Span, llm_response: LlmResponse) -> None:
                 }
             )
 
-        output = (
-            {"messages": [{"role": content.role, "parts": output_parts}]}
-            if output_parts
-            else content.model_dump(exclude_none=True)
-        )
+        if output_parts:
+            output = {"messages": [{"role": content.role, "parts": output_parts}]}
+        else:
+            output = content.model_dump(exclude_none=True)
+            # A text placeholder may carry metadata without any actual output.
+            # Preserve other payloads, including function calls and media.
+            if all(
+                not part.get("text")
+                and part.keys()
+                <= {"text", "thought", "thought_signature", "part_metadata"}
+                for part in output.get("parts", [])
+            ):
+                return
 
         # set gen_ai.output attribute required by APMPlus
         span.set_attribute(

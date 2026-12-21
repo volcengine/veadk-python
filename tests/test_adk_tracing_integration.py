@@ -381,7 +381,7 @@ class _WaitingModel(BaseLlm):
                 partial=True,
             )
         self.entered.set()
-        await asyncio.Event().wait()
+        await asyncio.wait_for(asyncio.Event().wait(), timeout=10)
 
 
 @pytest.mark.asyncio
