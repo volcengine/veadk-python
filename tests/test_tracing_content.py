@@ -17,7 +17,9 @@ from dataclasses import dataclass
 
 import pytest
 from google.adk.agents.run_config import RunConfig, StreamingMode
+from google.adk.events import Event
 from google.adk.models.lite_llm import LiteLlm
+from google.adk.models.llm_request import LlmRequest
 from google.adk.models.llm_response import LlmResponse
 from google.genai import types
 from opentelemetry import context as context_api
@@ -246,6 +248,13 @@ def test_legacy_litellm_joins_final_thoughts_only_in_traces(
         )
         try:
             with _start_test_span("call_llm") as span:
+                for part in parts[:3]:
+                    delta = LlmResponse(
+                        partial=True, content=types.ModelContent(parts=[part])
+                    )
+                    telemetry.trace_call_llm(
+                        legacy_litellm, "id", _FakeLlmRequest(), delta
+                    )
                 telemetry.trace_call_llm(
                     legacy_litellm, "id", _FakeLlmRequest(), response
                 )
@@ -263,7 +272,127 @@ def test_legacy_litellm_joins_final_thoughts_only_in_traces(
         {"type": "text", "content": "answer"},
     ]
     assert response.model_dump() == original
-    assert metrics[0] is response
+    assert metrics[-1] is response
+
+
+@pytest.mark.parametrize("source", ["before", "error", "reused_first"])
+def test_callback_thoughts_are_not_stream_fragments(legacy_litellm, source):
+    parts = [types.Part(thought=True, text=t) for t in ("one", "two")]
+    request = _FakeLlmRequest()
+    with _start_test_span("call_llm") as span:
+        if source != "before":
+            first = parts[0] if source == "reused_first" else parts[0].model_copy()
+            delta = LlmResponse(partial=True, content=types.ModelContent(parts=[first]))
+            telemetry.trace_call_llm(legacy_litellm, "id", request, delta)
+        replacement = LlmResponse(
+            partial=False, content=types.ModelContent(parts=[*parts, "ok"])
+        )
+        telemetry.trace_call_llm(legacy_litellm, "id", request, replacement)
+
+    assert span.attributes["gen_ai.completion.0.content"] == "one"
+    assert span.attributes["gen_ai.completion.1.content"] == "two"
+    (choice,) = [e for e in span.events if e.name == "gen_ai.choice"]
+    assert choice.attributes["message.parts.2.text"] == "ok"
+
+
+def test_replayed_thoughts_match_only_the_traced_model_reply(
+    legacy_litellm, monkeypatch
+):
+    context = legacy_litellm
+    context.session = _FakeSession()
+    thoughts = [types.Part(thought=True, text=t) for t in ("check", " ", "both")]
+    calls = [
+        types.Part(function_call=types.FunctionCall(id=name, name=name, args={}))
+        for name in ("weather", "time")
+    ]
+    final = types.ModelContent(parts=[*thoughts, *calls])
+    other = types.ModelContent(parts=[*thoughts, "unrelated"])
+    user = types.Content(role="user", parts=thoughts)
+    context.session.events = [Event(id="other", author="agent", content=other)]
+    request = LlmRequest(contents=[user, other])
+    with _start_test_span("invoke_agent") as parent:
+        token = context_api.attach(
+            context_api.set_value("agent_run_span_instance", parent)
+        )
+        try:
+            with _start_test_span("call_llm") as first:
+                for part in thoughts:
+                    delta = LlmResponse(
+                        partial=True, content=types.ModelContent(parts=[part])
+                    )
+                    telemetry.trace_call_llm(context, "first", request, delta)
+                response = LlmResponse(partial=False, content=final)
+                telemetry.trace_call_llm(context, "first", request, response)
+
+            context.session.events.append(
+                Event(id="first", author="agent", content=final)
+            )
+            # ADK copies the parts into the request after executing the tools.
+            replay = final.model_copy(deep=True)
+            results = types.Content(
+                role="user",
+                parts=[
+                    types.Part(
+                        function_response=types.FunctionResponse(
+                            id=name, name=name, response={"result": "ok"}
+                        )
+                    )
+                    for name in ("weather", "time")
+                ],
+            )
+            request = LlmRequest(contents=[user, other, replay, results])
+            original = request.model_dump()
+            with _start_test_span("call_llm") as second:
+                for partial in (True, False):
+                    reply = LlmResponse(
+                        partial=partial, content=types.ModelContent(parts=["done"])
+                    )
+                    telemetry.trace_call_llm(context, "second", request, reply)
+
+            # Two identical turns cannot be attributed to a unique session event.
+            context.session.events.append(
+                Event(id="copy", author="agent", content=replay)
+            )
+            attempts = []
+            extract = telemetry.ATTRIBUTES["llm"]["gen_ai.prompt"]
+
+            def count_prompts(params):
+                attempts.append(params.event_id)
+                return extract(params)
+
+            monkeypatch.setitem(
+                telemetry.ATTRIBUTES["llm"], "gen_ai.prompt", count_prompts
+            )
+            with _start_test_span("call_llm") as ambiguous:
+                telemetry.trace_call_llm(context, "ambiguous", request, delta)
+                telemetry.trace_call_llm(context, "ambiguous", request, reply)
+            assert ambiguous.attributes["gen_ai.prompt.7.content"] == "check"
+            assert attempts == ["ambiguous"]
+            context.session.events.pop()
+        finally:
+            context_api.detach(token)
+
+    (choice,) = [e for e in first.events if e.name == "gen_ai.choice"]
+    earlier, history = [
+        e for e in second.events if e.name == "gen_ai.assistant.message"
+    ]
+    assert earlier.attributes["parts.0.text"] == "check"
+    assert history.attributes["parts.0.text"] == "check both"
+    assert dict(history.attributes) == {
+        k.removeprefix("message."): v for k, v in choice.attributes.items()
+    }
+    assert second.attributes["gen_ai.prompt.0.content"] == "check"
+    assert second.attributes["gen_ai.prompt.3.content"] == "check"
+    assert second.attributes["gen_ai.prompt.7.content"] == "check both"
+    assert second.attributes["gen_ai.prompt.9.tool_calls.0.id"] == "time"
+    assert "gen_ai.prompt.12.content" not in second.attributes
+    assert request.model_dump() == original
+    assert len(context.session.events[-1].content.parts) == 5
+
+    # A separate run has no evidence that this history came from a stream.
+    with _start_test_span("call_llm") as separate:
+        telemetry.trace_call_llm(context, "third", request, reply)
+    assert separate.attributes["gen_ai.prompt.7.content"] == "check"
 
 
 @pytest.mark.parametrize(
@@ -284,8 +413,10 @@ def test_legacy_litellm_preserves_thought_boundaries(legacy_litellm, boundary):
         partial=False,
         content=types.ModelContent(parts=[*thoughts, boundary, *thoughts]),
     )
-    traced = telemetry._merge_legacy_litellm_thoughts(legacy_litellm, response)
-    assert traced.content.parts == [
+    traced = telemetry._merge_thought_prefix(
+        response.content, len(response.content.parts)
+    )
+    assert traced.parts == [
         types.Part(thought=True, text="ab"),
         boundary,
         *thoughts,
@@ -315,9 +446,12 @@ def test_preserve_thoughts_outside_legacy_litellm_sse(
             parts=[types.Part(thought=True, text=t) for t in ("a", "b")]
         ),
     )
-    assert (
-        telemetry._merge_legacy_litellm_thoughts(legacy_litellm, response) is response
-    )
+    with _start_test_span("call_llm") as span:
+        delta = response.model_copy(update={"partial": True})
+        telemetry.trace_call_llm(legacy_litellm, "id", _FakeLlmRequest(), delta)
+        telemetry.trace_call_llm(legacy_litellm, "id", _FakeLlmRequest(), response)
+    assert span.attributes["gen_ai.completion.0.content"] == "a"
+    assert span.attributes["gen_ai.completion.1.content"] == "b"
 
 
 def test_legacy_litellm_skips_model_lookup_without_a_traceable_final(
@@ -357,6 +491,8 @@ def test_legacy_litellm_skips_model_lookup_without_a_traceable_final(
 
     monkeypatch.setenv("OBSERVABILITY_OPENTELEMETRY_TRACE_CONTENT", "true")
     with _start_test_span("call_llm") as span:
+        delta = LlmResponse(partial=True, content=content)
+        telemetry.trace_call_llm(legacy_litellm, "id", _FakeLlmRequest(), delta)
         telemetry.trace_call_llm(legacy_litellm, "id", _FakeLlmRequest(), final)
         assert lookups
         assert span.attributes["gen_ai.completion.0.content"] == "a"

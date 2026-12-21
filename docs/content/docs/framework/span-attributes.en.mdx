@@ -82,7 +82,9 @@ VeADK's span attribute naming and value conventions follow the [OpenTelemetry](h
 
 During streaming, VeADK skips `gen_ai.choice`, `gen_ai.completion.*`, and the parent spans' `gen_ai.output` for responses marked `partial=true` or `interrupted=true`. If the stream stops before a complete reply arrives, VeADK preserves any input, usage, and errors already recorded. It does not reconstruct the reply from fragments.
 
-When streaming over SSE, the LiteLLM adapter in Google ADK 2.7–2.9 can keep each reasoning delta as a separate part in the final reply. For these three trace fields, VeADK joins consecutive plain-text reasoning parts (`thought=true`) at the start of a reply marked `partial=false`. It stops at a signature, additional metadata, answer text, a tool call, or media. The application response and session history stay unchanged.
+When streaming over SSE, the LiteLLM adapter in Google ADK 2.7–2.9 can keep each reasoning delta as a separate part in the final reply. For these three trace fields, VeADK checks the reply marked `partial=false` against the reasoning deltas from that call. It joins only consecutive plain-text reasoning parts (`thought=true`) at the start of the reply. It stops at a signature, additional metadata, answer text, a tool call, or media. Reasoning parts constructed separately by a callback stay separate.
+
+When a later request in the same agent run replays a reply that VeADK joined, `gen_ai.prompt.*` and `gen_ai.assistant.message` use the same grouping. If the original session event cannot be uniquely identified, VeADK keeps the original parts. Only trace records change. User input, the parent spans' `gen_ai.input`, the actual model request, the application response, and session history stay unchanged.
 
 The `call_llm` span records all tool calls in a single model reply in one `gen_ai.choice` event, in order as `message.tool_calls.0`, `message.tool_calls.1`, and so on. When a later request includes that reply in its history, the `gen_ai.assistant.message` event records the calls in the same order as `tool_calls.0`, `tool_calls.1`, and so on. Numbering restarts for each message and skips text parts.
 

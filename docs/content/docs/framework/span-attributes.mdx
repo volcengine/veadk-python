@@ -82,7 +82,9 @@ VeADK 的 Span 属性命名和值规范遵循 [OpenTelemetry](https://openteleme
 
 流式调用中，标记为 `partial=true` 或 `interrupted=true` 的响应不会写入 `gen_ai.choice`、`gen_ai.completion.*` 或父级 Span 的 `gen_ai.output`。如果流在完整回复到达前中断，已采集的输入、用量和错误信息会保留，采集端不会拼接分片来补全输出。
 
-使用 Google ADK 2.7–2.9 的 LiteLLM 适配器进行 SSE 流式调用时，最终回复可能将每段思考增量保留为独立的 Part。记录上述三个字段时，VeADK 将 `partial=false` 回复开头连续的纯文本思考片段（`thought=true`）合并为一段。遇到签名、额外元数据、正文、工具调用或媒体时停止合并。应用收到的回复和会话历史保持原样。
+使用 Google ADK 2.7–2.9 的 LiteLLM 适配器进行 SSE 流式调用时，最终回复可能将每段思考增量保留为独立的 Part。记录上述三个字段时，VeADK 会核对 `partial=false` 回复与本次流式调用的思考分片，只合并回复开头连续的纯文本思考片段（`thought=true`）。遇到签名、额外元数据、正文、工具调用或媒体时停止合并。回调单独构造的思考段保持原样。
+
+同一次 Agent 运行中，后续请求重放已合并的模型回复时，`gen_ai.prompt.*` 和 `gen_ai.assistant.message` 采用相同的合并方式。无法唯一匹配到原会话事件时，保留原始分段。合并只影响追踪记录，用户输入、父级 Span 的 `gen_ai.input`、实际模型请求、应用收到的回复和会话历史均保持原样。
 
 同一条模型回复中的多个工具调用记录在 `call_llm` Span 的同一条 `gen_ai.choice` 事件中，按调用顺序编号为 `message.tool_calls.0`、`message.tool_calls.1` 等。后续请求包含这条历史消息时，`gen_ai.assistant.message` 事件按相同顺序记录 `tool_calls.0`、`tool_calls.1` 等。每条消息独立编号，文本段不占用工具调用的序号。
 
