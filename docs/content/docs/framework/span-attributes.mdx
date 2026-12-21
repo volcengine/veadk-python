@@ -84,7 +84,9 @@ VeADK 的 Span 属性命名和值规范遵循 [OpenTelemetry](https://openteleme
 
 使用 Google ADK 2.7–2.9 的 LiteLLM 适配器进行 SSE 流式调用时，最终回复可能将每段思考增量保留为独立的 Part。记录上述三个字段时，VeADK 将 `partial=false` 回复开头连续的纯文本思考片段（`thought=true`）合并为一段。遇到签名、额外元数据、正文、工具调用或媒体时停止合并。应用收到的回复和会话历史保持原样。
 
-同一条模型回复中的多个工具调用记录在 `call_llm` Span 的同一条 `gen_ai.choice` 事件中。`message.tool_calls.0`、`message.tool_calls.1` 等按调用顺序连续编号，文本段不占用工具调用的序号。仅包含用量、错误信息或空文本的响应不会生成空的候选事件，也不会覆盖父级 Span 已有的输出。
+同一条模型回复中的多个工具调用记录在 `call_llm` Span 的同一条 `gen_ai.choice` 事件中，按调用顺序编号为 `message.tool_calls.0`、`message.tool_calls.1` 等。后续请求包含这条历史消息时，`gen_ai.assistant.message` 事件按相同顺序记录 `tool_calls.0`、`tool_calls.1` 等。每条消息独立编号，文本段不占用工具调用的序号。
+
+仅包含用量、错误信息或空文本的响应不会生成空的候选事件，也不会覆盖父级 Span 已有的输出。
 
 ### Tool 类
 

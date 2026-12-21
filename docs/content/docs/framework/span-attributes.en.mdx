@@ -84,7 +84,9 @@ During streaming, VeADK skips `gen_ai.choice`, `gen_ai.completion.*`, and the pa
 
 When streaming over SSE, the LiteLLM adapter in Google ADK 2.7–2.9 can keep each reasoning delta as a separate part in the final reply. For these three trace fields, VeADK joins consecutive plain-text reasoning parts (`thought=true`) at the start of a reply marked `partial=false`. It stops at a signature, additional metadata, answer text, a tool call, or media. The application response and session history stay unchanged.
 
-The `call_llm` span records all tool calls in a single model reply in one `gen_ai.choice` event. It numbers them consecutively as `message.tool_calls.0`, `message.tool_calls.1`, and so on, regardless of intervening text parts. Responses containing only usage, error metadata, or empty text neither emit empty choices nor overwrite existing output on parent spans.
+The `call_llm` span records all tool calls in a single model reply in one `gen_ai.choice` event, in order as `message.tool_calls.0`, `message.tool_calls.1`, and so on. When a later request includes that reply in its history, the `gen_ai.assistant.message` event records the calls in the same order as `tool_calls.0`, `tool_calls.1`, and so on. Numbering restarts for each message and skips text parts.
+
+Responses containing only usage, error metadata, or empty text neither emit empty choices nor overwrite existing output on parent spans.
 
 ### Tool
 

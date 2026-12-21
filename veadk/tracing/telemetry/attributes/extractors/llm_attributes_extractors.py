@@ -15,6 +15,7 @@
 import json
 
 from google.adk.agents.run_config import StreamingMode
+from google.genai import types
 from veadk.tracing.telemetry.attributes.extractors.types import (
     ExtractorResponse,
     LLMAttributesParams,
@@ -352,6 +353,17 @@ def llm_gen_ai_completion(params: LLMAttributesParams) -> ExtractorResponse:
     return ExtractorResponse(content=messages)
 
 
+def _tool_call_attributes(
+    prefix: str, call: types.FunctionCall, call_id: str
+) -> dict[str, str]:
+    return {
+        f"{prefix}.id": call_id,
+        f"{prefix}.type": "function",
+        f"{prefix}.function.name": call.name or "<unknown_function_name>",
+        f"{prefix}.function.arguments": safe_json_serialize(call.args or {}),
+    }
+
+
 def llm_gen_ai_messages(params: LLMAttributesParams) -> ExtractorResponse:
     """Extract complete conversation messages as structured events.
 
@@ -458,32 +470,20 @@ def llm_gen_ai_messages(params: LLMAttributesParams) -> ExtractorResponse:
                     if len(user_event["gen_ai.user.message"].items()) > 1:
                         events.append(user_event)
                 elif content.role == "model":
-                    event = {}
-                    event["gen_ai.assistant.message"] = {"role": content.role}
+                    message = {"role": content.role}
+                    tool_index = 0
                     for idx, part in enumerate(content.parts):
                         if part.text:
-                            event["gen_ai.assistant.message"].update(
-                                {
-                                    f"parts.{idx}.type": "text",
-                                    f"parts.{idx}.text": part.text,
-                                }
+                            message[f"parts.{idx}.type"] = "text"
+                            message[f"parts.{idx}.text"] = part.text
+                        if call := part.function_call:
+                            message.update(
+                                _tool_call_attributes(
+                                    f"tool_calls.{tool_index}", call, str(call.id)
+                                )
                             )
-                        if part.function_call:
-                            event["gen_ai.assistant.message"].update(
-                                {
-                                    "tool_calls.0.id": str(part.function_call.id),
-                                    "tool_calls.0.type": "function",
-                                    "tool_calls.0.function.name": part.function_call.name
-                                    if part.function_call.name
-                                    else "<unknown_function_name>",
-                                    "tool_calls.0.function.arguments": safe_json_serialize(
-                                        part.function_call.args
-                                    )
-                                    if part.function_call.args
-                                    else json.dumps({}),
-                                }
-                            )
-                    events.append(event)
+                            tool_index += 1
+                    events.append({"gen_ai.assistant.message": message})
 
     return ExtractorResponse(type="event_list", content=events)
 
@@ -686,12 +686,12 @@ def llm_gen_ai_choice(params: LLMAttributesParams) -> ExtractorResponse:
 
         # Tool calls form their own array, independent of text part indices.
         if call := part.function_call:
-            prefix = f"message.tool_calls.{tool_index}"
-            message[f"{prefix}.id"] = call.id or "<unkown_function_call_id>"
-            message[f"{prefix}.type"] = "function"
-            message[f"{prefix}.function.name"] = call.name or "<unknown_function_name>"
-            message[f"{prefix}.function.arguments"] = safe_json_serialize(
-                call.args or {}
+            message.update(
+                _tool_call_attributes(
+                    f"message.tool_calls.{tool_index}",
+                    call,
+                    call.id or "<unkown_function_call_id>",
+                )
             )
             tool_index += 1
 

@@ -363,7 +363,7 @@ def test_legacy_litellm_skips_model_lookup_without_a_traceable_final(
         assert span.attributes["gen_ai.completion.1.content"] == "b"
 
 
-def test_stream_records_parallel_tool_calls_in_one_choice(monkeypatch):
+def test_stream_records_parallel_tool_calls_in_one_choice_and_replays_them(monkeypatch):
     monkeypatch.setenv("OBSERVABILITY_OPENTELEMETRY_TRACE_CONTENT", "true")
     context = _FakeInvocationContext()
     request = _FakeLlmRequest()
@@ -395,6 +395,60 @@ def test_stream_records_parallel_tool_calls_in_one_choice(monkeypatch):
                 json.loads(choice.attributes[f"{prefix}.function.arguments"])
                 == call.args
             )
+
+    # The next request replays the previous assistant turn and both tool results.
+    results = types.Content(
+        role="user",
+        parts=[
+            types.Part(
+                function_response=types.FunctionResponse(
+                    id=call.id, name=call.name, response={"result": "ok"}
+                )
+            )
+            for call in calls
+        ],
+    )
+    request.contents = [*request.contents, final.content, results]
+    with _start_test_span("call_llm") as next_span:
+        reply = LlmResponse(content=types.ModelContent(parts=["done"]))
+        telemetry.trace_call_llm(context, "next-id", request, reply)
+
+    (history,) = [e for e in next_span.events if e.name == "gen_ai.assistant.message"]
+    assert dict(history.attributes) == {
+        key.removeprefix("message."): value for key, value in choice.attributes.items()
+    }
+    assert [
+        e.attributes["id"] for e in next_span.events if e.name == "gen_ai.tool.message"
+    ] == ["a", "b"]
+
+
+def test_parallel_tool_calls_keep_legacy_missing_ids(monkeypatch):
+    monkeypatch.setenv("OBSERVABILITY_OPENTELEMETRY_TRACE_CONTENT", "true")
+    names = ["weather", "time"]
+    content = types.ModelContent(
+        parts=[types.Part.from_function_call(name=name, args={}) for name in names]
+    )
+    request = _FakeLlmRequest()
+    request.contents = [content]
+    response = LlmResponse(partial=False, content=content)
+    with _start_test_span("call_llm") as span:
+        telemetry.trace_call_llm(_FakeInvocationContext(), "id", request, response)
+
+    (choice,) = [e for e in span.events if e.name == "gen_ai.choice"]
+    (history,) = [e for e in span.events if e.name == "gen_ai.assistant.message"]
+    # Keep the exact legacy wire values, including the placeholder spelling.
+    placeholder = "<unkown_function_call_id>"
+    for index, name in enumerate(names):
+        key = f"tool_calls.{index}"
+        assert choice.attributes[f"message.{key}.id"] == placeholder
+        assert history.attributes[f"{key}.id"] == "None"
+        assert history.attributes[f"{key}.function.name"] == name
+        for field in ("prompt", "completion"):
+            assert (
+                span.attributes[f"gen_ai.{field}.{index}.tool_calls.0.id"]
+                == placeholder
+            )
+        assert content.parts[index].function_call.id is None
 
 
 @pytest.mark.parametrize(
