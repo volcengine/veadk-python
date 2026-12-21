@@ -18,6 +18,86 @@ VeADK 的可观测能力遵循 [OpenTelemetry](https://opentelemetry.io/docs/spe
 
 提供方未返回可取得的响应 ID 时，该属性会省略，不会用 HTTP request ID、SDK 自动生成的 ID、tool call ID 或历史响应 ID 替代。失败尝试的 ID 保留在其对应的 `model_request` span 中，重试或 fallback 后的 `call_llm` 记录实际交付响应的 ID。
 
+## 知识库检索
+
+启用链路追踪后，每次调用 `KnowledgeBase.search` 都会记录一次完整检索。使用 Viking 知识库时，还能看到客户端请求。两层耗时均以秒为单位。完整检索已包含客户端耗时，不能相加。
+
+| 观测范围 | Span 名称与类型 | 耗时指标 |
+| --- | --- | --- |
+| 所有后端的完整检索 | `retrieval`（`INTERNAL`） | `gen_ai.retrieval.duration` |
+| 单次 Viking 检索请求 | `knowledge_search_knowledge`（`CLIENT`） | `knowledge.client.operation.duration` |
+
+通过名称或实例传入同一个内置后端时，完整检索的 span 和耗时指标使用相同的 `veadk.knowledge.backend` 标签。自定义后端使用 `custom`。
+
+Viking 检索的 `retrieval` span 从后端配置 `cloud_provider` 读取 `gen_ai.provider.name`（`volcengine` 或 `byteplus`），其中 `volces` 归一为 `volcengine`。无法识别提供方时省略该属性。该属性不作为指标维度。
+
+### Viking SDK 探针
+
+VeADK 记录使用 API Key 的 HTTP 请求和未启用探针的 SDK 请求。若已启用 SDK 探针，VeADK 仅在以下条件都满足时接管客户端采集。
+
+- 探针的 `supported_suppression_keys` 包含 `suppress_viking_knowledge_instrumentation`。
+- 全局 OpenTelemetry `TracerProvider` 和 `MeterProvider` 可以分别提供有效的 Tracer 和客户端耗时直方图。Python SDK 的 `MeterProvider` 及其子类至少需要一个 `MetricReader`。
+
+VeADK 与探针可以按任意顺序升级。若条件不满足、直方图初始化失败或客户端 span 启动失败，已启用的探针仍按自身配置采集 SDK 客户端数据。接管后，客户端数据使用全局 Provider，Trace 未采样时仍记录耗时。
+
+VeADK 在接管的 SDK 调用期间抑制探针。通过 VeADK 嵌套发起的检索会单独判断是否接管。调用方在最外层检索前设置的抑制标志仍然有效。外层已接管时，再次设置同一个布尔标志无法区分抑制来源。如需关闭内层调用的全部自动埋点，请在内层使用 OpenTelemetry 的 `suppress_instrumentation()`。在同一上下文中直接嵌套调用原生 SDK 会继承外层的抑制标志，可能缺少该次客户端记录。
+
+### 检索结果与错误
+
+VeADK 为每次 Viking SDK 检索创建独立客户端，避免嵌套或并发查询相互覆盖端点和凭证。使用 API Key 时，每次调用 `_do_request` 记录一次客户端耗时。如果自定义传输在该方法内重试或使用缓存，客户端和完整检索按最终返回的结果或抛出的异常记录状态。内部的 HTTP 尝试不会产生额外的 Viking 客户端记录。
+
+Viking API Key 请求或 Context Search 请求发生 HTTP 错误时，若完整检索原样返回失败结果或抛出原异常，VeADK 会将 HTTP 状态码记为 `error.type`，并省略命中数和正文。即使随后解析响应失败，VeADK 也会保留已知的 HTTP 错误码，并原样抛出解析异常。重试成功或用备用结果补回命中时，完整检索按最终结果记录。失败的 Viking 请求仍保留在对应的客户端 span 和指标中。
+
+使用 AK/SK 或 IAM 时，`volcengine` SDK 1.0.228 的 `search_knowledge` 只从 HTTP 200 响应中提取 `data`，丢弃顶层 `code`。若服务返回非零业务码和空的 `data` 对象且 SDK 未抛异常，客户端和完整检索都可能将业务失败记为零命中。
+
+自定义后端使用 `ThreadPoolExecutor` 转发检索时，请为每次提交单独复制上下文。先执行 `from contextvars import copy_context`，再用 `pool.submit(copy_context().run, inner_kb.search, query).result()` 提交任务并获取结果。否则，外层检索可能丢失工作线程中的 HTTP 错误状态。
+
+### 从指标中移除集合名
+
+VeADK 通过全局 OpenTelemetry `MeterProvider` 记录耗时。只有 VeADK 自行记录的客户端耗时带有 `instrumentation_source=veadk`。
+
+即使没有导出 span，或设置了 `OBSERVABILITY_OPENTELEMETRY_TRACE_CONTENT=false`，`knowledge.client.operation.duration` 仍可通过 `gen_ai.knowledge.collection` 导出原始集合名。若集合名包含租户或客户标识，请在实际记录该指标的 `MeterProvider` 上配置过滤。探针使用独立的 Provider 时也要配置。
+
+创建 Python SDK 的 `MeterProvider` 时，传入你的 `MetricReader`。以下示例用 `View` 限定保留的维度。被过滤的属性仍可能出现在样本（exemplar）中，因此示例同时关闭该 Provider 的所有 exemplar。配置多个匹配的 `View` 时，需要逐一过滤。此设置不影响 span。
+
+```python
+from opentelemetry.sdk.metrics import AlwaysOffExemplarFilter, MeterProvider
+from opentelemetry.sdk.metrics.view import View
+
+
+def create_meter_provider(reader):
+    view = View(
+        instrument_name="knowledge.client.operation.duration",
+        attribute_keys={
+            "gen_ai.operation.name",
+            "gen_ai.operation.type",
+            "gen_ai.system",
+            "error.type",
+            "instrumentation_source",
+        },
+    )
+    return MeterProvider(
+        metric_readers=[reader], views=[view], exemplar_filter=AlwaysOffExemplarFilter()
+    )
+```
+
+### 命中元数据与正文采集
+
+Viking 在每条检索结果的 `metadata` 中用命中切片的 `point_id` 补充 `id`，用原始召回分数补充 `score`（包括零分）。无法编码为 UTF-8 的 `point_id` 会被跳过，保留命中内容和用户已有的元数据。同名键不会被覆盖。
+
+VeADK 默认在两层 span 中记录内容。每层最多预览前 20 条命中，查询文本最多 1024 个字符，超过 256 个字符的标识符会省略。预览限制不影响 `veadk.retrieval.result_count` 记录的实际条数。内容开关和预览限制均不影响检索返回值。
+
+| Span | 内容属性 | 记录内容 |
+| --- | --- | --- |
+| 完整检索 | `gen_ai.retrieval.query.text` | 查询文本 |
+| 完整检索 | `gen_ai.retrieval.documents` | JSON 数组字符串。所有命中的 `content` 合计最多 1024 个字符。元数据中只记录非空字符串 `id` 和有限数值 `score`，缺失或无效的字段会省略。 |
+| Viking 客户端 | `veadk.knowledge.viking.request` | 包含 `query` 的 JSON 字符串。`limit` 和完整检索的 `gen_ai.retrieval.top_k` 仅记录 64 位有符号整数范围内的正整数。 |
+| Viking 客户端 | `veadk.knowledge.viking.response` | JSON 字符串。`result_list` 只包含可用的 `point_id`、`doc_id`、`chunk_id`、`score` 和 `rerank_score`，不重复记录命中正文。 |
+
+OpenTelemetry SDK 的属性长度限制还会作用于序列化后的字符串。如果配置了较小的 `OTEL_SPAN_ATTRIBUTE_VALUE_LENGTH_LIMIT` 或 `OTEL_ATTRIBUTE_VALUE_LENGTH_LIMIT`，截断后的 JSON 可能无法解析。
+
+关闭探针的正文采集不会影响 VeADK。要关闭 VeADK 的正文采集，请将 `observability.opentelemetry.trace_content`（环境变量 `OBSERVABILITY_OPENTELEMETRY_TRACE_CONTENT`）设为 `false`。当前上下文中的 `override_enable_content_tracing=true` 仍可为该次调用开启正文采集。工具调用的采集规则保持不变。
+
 ## 支持的平台
 
 VeADK 通过不同的数据导出器（Exporter），将 Tracing 数据上报至多个火山引擎及第三方平台：
