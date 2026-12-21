@@ -15,13 +15,16 @@
 from typing import Any
 
 from google.adk.agents.invocation_context import InvocationContext
+from google.adk.agents.run_config import StreamingMode
 from google.adk.events import Event
+from google.adk.models.lite_llm import LiteLlm
 from google.adk.models.llm_request import LlmRequest
 from google.adk.models.llm_response import LlmResponse
 from google.adk.tools import BaseTool
 from opentelemetry import trace
 from opentelemetry.context import get_value
 from opentelemetry.sdk.trace import Span, _Span
+from packaging.version import Version
 
 from veadk.tracing.telemetry.attributes.attributes import ATTRIBUTES, get_attributes
 from veadk.tracing.telemetry.attributes.extractors.types import (
@@ -31,6 +34,7 @@ from veadk.tracing.telemetry.attributes.extractors.types import (
 )
 from veadk.tracing.telemetry.content_tracing import should_trace_content
 from veadk.tracing.telemetry import portal_metrics
+from veadk.utils import adk_compat
 from veadk.utils.logger import get_logger, safe_warning
 from veadk.utils.misc import safe_json_serialize
 
@@ -169,6 +173,46 @@ def _is_incomplete_response(response: LlmResponse) -> bool:
         getattr(response, "partial", None) is True
         or getattr(response, "interrupted", None) is True
     )
+
+
+def _merge_legacy_litellm_thoughts(
+    context: InvocationContext, response: LlmResponse
+) -> LlmResponse:
+    """Compact the leading reasoning deltas in a completed LiteLLM trace."""
+    # Before ADK 2.10, LiteLlm copied reasoning deltas into the final SSE
+    # response as separate parts. It explicitly marks that response non-partial.
+    if (
+        getattr(response, "partial", None) is not False
+        or getattr(context.run_config, "streaming_mode", None) != StreamingMode.SSE
+        or not should_trace_content()
+    ):
+        return response
+    content = response.content
+    if not content or not content.parts or len(content.parts) < 2:
+        return response
+    parts = content.parts
+    if (
+        not parts[0].thought
+        or not parts[1].thought
+        or not Version("2.7.0") <= adk_compat.get_adk_version() < Version("2.10.0")
+        or not isinstance(getattr(context.agent, "canonical_model", None), LiteLlm)
+    ):
+        return response
+
+    texts = []
+    for part in parts:
+        if not part.thought or not part.text:
+            break
+        # Signatures, metadata and other payloads delimit distinct blocks.
+        if part.model_dump(exclude_none=True).keys() - {"thought", "text"}:
+            break
+        texts.append(part.text)
+    if len(texts) < 2:
+        return response
+
+    merged = parts[0].model_copy(update={"text": "".join(texts)})
+    traced = content.model_copy(update={"parts": [merged, *parts[len(texts) :]]})
+    return response.model_copy(update={"content": traced})
 
 
 def _set_agent_output_attribute(span: Span, llm_response: LlmResponse) -> None:
@@ -462,6 +506,17 @@ def _record_llm_span(
 
     from veadk.agent import Agent
 
+    incomplete = _is_incomplete_response(llm_response)
+    if not incomplete:
+        try:
+            llm_response = _merge_legacy_litellm_thoughts(
+                invocation_context, llm_response
+            )
+        except Exception as exc:
+            safe_warning(
+                logger, "Failed to merge LiteLLM thoughts (%s)", type(exc).__name__
+            )
+
     set_common_attributes_on_model_span(
         invocation_context=invocation_context,
         llm_response=llm_response,
@@ -497,7 +552,6 @@ def _record_llm_span(
         llm_response=llm_response,
     )
 
-    incomplete = _is_incomplete_response(llm_response)
     for attr_name, attr_extractor in llm_attributes_mapping.items():
         if incomplete and attr_name in ("gen_ai.choice", "gen_ai.completion"):
             continue

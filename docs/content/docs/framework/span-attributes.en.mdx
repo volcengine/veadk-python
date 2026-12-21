@@ -82,6 +82,8 @@ VeADK's span attribute naming and value conventions follow the [OpenTelemetry](h
 
 During streaming, VeADK skips `gen_ai.choice`, `gen_ai.completion.*`, and the parent spans' `gen_ai.output` for responses marked `partial=true` or `interrupted=true`. If the stream stops before a complete reply arrives, VeADK preserves any input, usage, and errors already recorded. It does not reconstruct the reply from fragments.
 
+When streaming over SSE, the LiteLLM adapter in Google ADK 2.7–2.9 can keep each reasoning delta as a separate part in the final reply. For these three trace fields, VeADK joins consecutive plain-text reasoning parts (`thought=true`) at the start of a reply marked `partial=false`. It stops at a signature, additional metadata, answer text, a tool call, or media. The application response and session history stay unchanged.
+
 The `call_llm` span records all tool calls in a single model reply in one `gen_ai.choice` event. It numbers them consecutively as `message.tool_calls.0`, `message.tool_calls.1`, and so on, regardless of intervening text parts. Responses containing only usage, error metadata, or empty text neither emit empty choices nor overwrite existing output on parent spans.
 
 ### Tool

@@ -16,15 +16,19 @@ import json
 from dataclasses import dataclass
 
 import pytest
+from google.adk.agents.run_config import RunConfig, StreamingMode
+from google.adk.models.lite_llm import LiteLlm
 from google.adk.models.llm_response import LlmResponse
 from google.genai import types
 from opentelemetry import context as context_api
 from opentelemetry.sdk import trace as trace_sdk
+from packaging.version import Version
 
 from veadk.config import settings
 from veadk.tracing.telemetry import telemetry
 from veadk.tracing.telemetry.content_tracing import should_trace_content
 from veadk.tracing.telemetry.portal_metrics import PortalMetricRecorder
+from veadk.utils import adk_compat
 
 
 @dataclass
@@ -212,6 +216,151 @@ def test_stream_records_only_the_complete_response(monkeypatch):
         (choice,) = [e for e in span.events if e.name == "gen_ai.choice"]
         assert choice.attributes["message.content"] == "Hello"
         assert span.attributes["gen_ai.completion.0.content"] == "Hello"
+
+
+@pytest.fixture
+def legacy_litellm(monkeypatch):
+    monkeypatch.setenv("OBSERVABILITY_OPENTELEMETRY_TRACE_CONTENT", "true")
+    monkeypatch.setattr(adk_compat, "get_adk_version", lambda: Version("2.9.2"))
+    context = _FakeInvocationContext()
+    context.run_config = RunConfig(streaming_mode=StreamingMode.SSE)
+    context.agent = _FakeAgent()
+    context.agent.canonical_model = LiteLlm(model="openai/test")
+    return context
+
+
+def test_legacy_litellm_joins_final_thoughts_only_in_traces(
+    legacy_litellm, monkeypatch
+):
+    parts = [types.Part(thought=True, text=t) for t in ("look", " ", "up")]
+    parts.append(types.Part(text="answer"))
+    response = LlmResponse(partial=False, content=types.ModelContent(parts=parts))
+    original = response.model_dump()
+    metrics = []
+    monkeypatch.setattr(
+        telemetry, "_upload_call_llm_metrics", lambda *args: metrics.append(args[-1])
+    )
+    with _start_test_span("invoke_agent") as parent:
+        token = context_api.attach(
+            context_api.set_value("agent_run_span_instance", parent)
+        )
+        try:
+            with _start_test_span("call_llm") as span:
+                telemetry.trace_call_llm(
+                    legacy_litellm, "id", _FakeLlmRequest(), response
+                )
+        finally:
+            context_api.detach(token)
+
+    assert span.attributes["gen_ai.completion.0.content"] == "look up"
+    assert span.attributes["gen_ai.completion.1.content"] == "answer"
+    assert "gen_ai.completion.2.content" not in span.attributes
+    (choice,) = [e for e in span.events if e.name == "gen_ai.choice"]
+    assert choice.attributes["message.parts.0.text"] == "look up"
+    assert choice.attributes["message.parts.1.text"] == "answer"
+    assert json.loads(parent.attributes["gen_ai.output"])["messages"][0]["parts"] == [
+        {"type": "reasoning", "content": "look up"},
+        {"type": "text", "content": "answer"},
+    ]
+    assert response.model_dump() == original
+    assert metrics[0] is response
+
+
+@pytest.mark.parametrize(
+    "boundary",
+    [
+        types.Part(thought=True, text="signed", thought_signature=b"signature"),
+        types.Part(thought=True, thought_signature=b"signature"),
+        types.Part(thought=True, text="tagged", part_metadata={}),
+        types.Part(text="answer"),
+        types.Part.from_function_call(name="lookup", args={}),
+        types.Part.from_bytes(data=b"image", mime_type="image/png"),
+    ],
+    ids=["signed-text", "signature", "metadata", "answer", "tool", "media"],
+)
+def test_legacy_litellm_preserves_thought_boundaries(legacy_litellm, boundary):
+    thoughts = [types.Part(thought=True, text=t) for t in ("a", "b")]
+    response = LlmResponse(
+        partial=False,
+        content=types.ModelContent(parts=[*thoughts, boundary, *thoughts]),
+    )
+    traced = telemetry._merge_legacy_litellm_thoughts(legacy_litellm, response)
+    assert traced.content.parts == [
+        types.Part(thought=True, text="ab"),
+        boundary,
+        *thoughts,
+    ]
+
+
+@pytest.mark.parametrize(
+    "version, mode, lite",
+    [
+        ("2.10.0", StreamingMode.SSE, True),
+        ("0.0.0", StreamingMode.SSE, True),
+        ("2.7.1", StreamingMode.NONE, True),
+        ("2.7.1", StreamingMode.BIDI, True),
+        ("2.7.1", StreamingMode.SSE, False),
+    ],
+)
+def test_preserve_thoughts_outside_legacy_litellm_sse(
+    legacy_litellm, monkeypatch, version, mode, lite
+):
+    monkeypatch.setattr(adk_compat, "get_adk_version", lambda: Version(version))
+    legacy_litellm.run_config.streaming_mode = mode
+    if not lite:
+        legacy_litellm.agent.canonical_model = object()
+    response = LlmResponse(
+        partial=False,
+        content=types.ModelContent(
+            parts=[types.Part(thought=True, text=t) for t in ("a", "b")]
+        ),
+    )
+    assert (
+        telemetry._merge_legacy_litellm_thoughts(legacy_litellm, response) is response
+    )
+
+
+def test_legacy_litellm_skips_model_lookup_without_a_traceable_final(
+    legacy_litellm, monkeypatch
+):
+    lookups = []
+
+    class Agent(_FakeAgent):
+        @property
+        def canonical_model(self):
+            lookups.append(True)
+            raise RuntimeError("model unavailable")
+
+    legacy_litellm.agent = Agent()
+    content = types.ModelContent(
+        parts=[types.Part(thought=True, text=t) for t in ("a", "b")]
+    )
+    with _start_test_span("call_llm") as span:
+        for response in (
+            LlmResponse(content=content, partial=True),
+            LlmResponse(content=content, partial=False, interrupted=True),
+        ):
+            telemetry.trace_call_llm(legacy_litellm, "id", _FakeLlmRequest(), response)
+        assert "gen_ai.choice" not in _event_names(span)
+        # Callback short circuits can omit the partial flag.
+        telemetry.trace_call_llm(
+            legacy_litellm, "id", _FakeLlmRequest(), LlmResponse(content=content)
+        )
+        assert span.attributes["gen_ai.completion.0.content"] == "a"
+
+    final = LlmResponse(content=content, partial=False)
+    monkeypatch.setenv("OBSERVABILITY_OPENTELEMETRY_TRACE_CONTENT", "false")
+    with _start_test_span("call_llm") as span:
+        telemetry.trace_call_llm(legacy_litellm, "id", _FakeLlmRequest(), final)
+        assert "gen_ai.choice" not in _event_names(span)
+    assert not lookups
+
+    monkeypatch.setenv("OBSERVABILITY_OPENTELEMETRY_TRACE_CONTENT", "true")
+    with _start_test_span("call_llm") as span:
+        telemetry.trace_call_llm(legacy_litellm, "id", _FakeLlmRequest(), final)
+        assert lookups
+        assert span.attributes["gen_ai.completion.0.content"] == "a"
+        assert span.attributes["gen_ai.completion.1.content"] == "b"
 
 
 def test_stream_records_parallel_tool_calls_in_one_choice(monkeypatch):
