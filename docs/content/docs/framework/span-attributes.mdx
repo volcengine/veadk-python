@@ -80,6 +80,8 @@ VeADK 的 Span 属性命名和值规范遵循 [OpenTelemetry](https://openteleme
 | 22 | `input.value` | 完整 LLM 请求体 | *（供调试使用）* 序列化输出请求对象 |
 | 23 | `output.value` | 完整 LLM 响应体 | *（供调试使用）* 序列化输出响应对象 |
 
+流式调用中，标记为 `partial=true` 或 `interrupted=true` 的响应不会写入 `gen_ai.choice`、`gen_ai.completion.*` 或父级 Span 的 `gen_ai.output`。仅包含用量或错误信息的响应不会生成空的候选事件。如果流在完整回复到达前中断，已采集的输入、用量和错误信息会保留，采集端不会拼接分片来补全输出。
+
 ### Tool 类
 
 | 序号 | 埋点字段名 | 含义 | 注释 |

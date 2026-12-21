@@ -724,7 +724,8 @@ def llm_gen_ai_choice(params: LLMAttributesParams) -> ExtractorResponse:
                         else json.dumps({})
                     )
 
-    return ExtractorResponse(type="event", content=message)
+    # Usage-only and error-only responses do not represent a model choice.
+    return ExtractorResponse(type="event", content=message or None)
 
 
 def llm_input_value(params: LLMAttributesParams) -> ExtractorResponse:

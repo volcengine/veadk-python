@@ -162,6 +162,15 @@ def _set_agent_input_attribute(
                 )
 
 
+def _is_incomplete_response(response: LlmResponse) -> bool:
+    # ADK may forward the last partial when a stream closes without a final
+    # response. Keep it out of both choice events and their attribute fallbacks.
+    return (
+        getattr(response, "partial", None) is True
+        or getattr(response, "interrupted", None) is True
+    )
+
+
 def _set_agent_output_attribute(span: Span, llm_response: LlmResponse) -> None:
     """Set agent output attributes and events on the given span.
 
@@ -176,7 +185,7 @@ def _set_agent_output_attribute(span: Span, llm_response: LlmResponse) -> None:
         - Follows gen_ai attribute conventions
         - Handles multipart responses with proper indexing
     """
-    if not should_trace_content():
+    if not should_trace_content() or _is_incomplete_response(llm_response):
         return
 
     content = llm_response.content
@@ -480,7 +489,10 @@ def _record_llm_span(
         llm_response=llm_response,
     )
 
+    incomplete = _is_incomplete_response(llm_response)
     for attr_name, attr_extractor in llm_attributes_mapping.items():
+        if incomplete and attr_name in ("gen_ai.choice", "gen_ai.completion"):
+            continue
         if attr_name == "gen_ai.messages" and getattr(
             span, _LLM_REQUEST_EVENTS_RECORDED_ATTR, False
         ):

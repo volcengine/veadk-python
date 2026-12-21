@@ -80,6 +80,8 @@ VeADK's span attribute naming and value conventions follow the [OpenTelemetry](h
 | 22 | `input.value` | The complete LLM request body | *(for debugging)* The serialized output request object |
 | 23 | `output.value` | The complete LLM response body | *(for debugging)* The serialized output response object |
 
+During streaming, VeADK skips `gen_ai.choice`, `gen_ai.completion.*`, and the parent spans' `gen_ai.output` for responses marked `partial=true` or `interrupted=true`. Responses containing only usage or error metadata do not produce empty choice events. If the stream stops before a complete reply arrives, VeADK preserves any input, usage, and errors already recorded. It does not reconstruct the reply from fragments.
+
 ### Tool
 
 | No. | Attribute Name | Meaning | Notes |

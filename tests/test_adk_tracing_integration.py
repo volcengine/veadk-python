@@ -74,6 +74,7 @@ class _ToolModel(BaseLlm):
 @pytest.fixture(params=["", "otel_semconv_1_36"], ids=["default", "legacy"])
 def tracing(monkeypatch, request):
     monkeypatch.setenv("ADK_TELEMETRY_SCHEMA_VERSION_OPT_IN", request.param)
+    monkeypatch.setenv("OBSERVABILITY_OPENTELEMETRY_TRACE_CONTENT", "true")
     monkeypatch.setenv("ENABLE_APMPLUS", "false")
     monkeypatch.setenv("ENABLE_COZELOOP", "false")
     monkeypatch.setenv("ENABLE_TLS", "false")
@@ -139,7 +140,6 @@ async def test_tool_telemetry_preserves_tool_outcome(
     tracing, monkeypatch, stage, tool_fails
 ):
     tracer, exported = tracing
-    monkeypatch.setenv("OBSERVABILITY_OPENTELEMETRY_TRACE_CONTENT", "true")
     failures = []
     tool_latencies = []
     tool_error = RuntimeError("tool failed")
@@ -226,7 +226,7 @@ async def test_tool_telemetry_preserves_cancellation(tracing, monkeypatch):
 
 
 class _TextModel(BaseLlm):
-    interrupt: bool = False
+    interrupt: type[Exception] | None = None
 
     async def generate_content_async(self, llm_request, stream=False):
         if stream:
@@ -235,7 +235,7 @@ class _TextModel(BaseLlm):
                 partial=True,
             )
             if self.interrupt:
-                raise RuntimeError("model interrupted")
+                raise self.interrupt("model interrupted")
         yield LlmResponse(content=types.ModelContent(parts=[types.Part(text="done")]))
 
 
@@ -268,22 +268,44 @@ async def test_llm_telemetry_preserves_responses(tracing, monkeypatch, stream, s
     assert span.status.is_ok
     if stage != "setup":
         assert span.attributes["gen_ai.span.kind"] == "llm"
+        assert span.attributes["gen_ai.completion.0.content"] == "done"
+        (choice,) = [e for e in span.events if e.name == "gen_ai.choice"]
+        assert choice.attributes["message.content"] == "done"
+
+
+def _assert_interrupted_stream(exported):
+    spans = exported.get_finished_spans()
+    (call,) = [s for s in spans if s.name == "call_llm"]
+    assert call.attributes["gen_ai.prompt.0.content"] == "run"
+    assert not any(k.startswith("gen_ai.completion.") for k in call.attributes)
+    for kind in ("workflow", "agent"):
+        (parent,) = [s for s in spans if s.attributes.get("gen_ai.span.kind") == kind]
+        user_input = json.loads(parent.attributes["gen_ai.input"])
+        assert user_input["parts"][0]["text"] == "run"
+        assert "gen_ai.output" not in parent.attributes
+    assert not any(e.name == "gen_ai.choice" for s in spans for e in s.events)
+    return call
 
 
 @pytest.mark.asyncio
-async def test_llm_telemetry_preserves_interrupted_stream_error(tracing, monkeypatch):
-    tracer, _ = tracing
+@pytest.mark.parametrize("error", [RuntimeError, TimeoutError])
+async def test_llm_telemetry_preserves_interrupted_stream_error(
+    tracing, monkeypatch, error
+):
+    tracer, exported = tracing
     fail = Mock(side_effect=ValueError("metrics failed"))
     monkeypatch.setattr(
         telemetry.portal_metrics.portal_metric_recorder, "record_call_llm", fail
     )
-    runner = _runner(_TextModel(model="local", interrupt=True), tracer)
+    runner = _runner(_TextModel(model="local", interrupt=error), tracer)
     try:
-        with pytest.raises(RuntimeError, match="model interrupted"):
+        with pytest.raises(error, match="model interrupted"):
             await _run(runner, "model-interrupted", stream=True)
         assert fail.called
     finally:
         await runner.close()
+    call = _assert_interrupted_stream(exported)
+    assert not call.status.is_ok
 
 
 @pytest.mark.asyncio
@@ -318,6 +340,17 @@ async def test_concurrent_runs_keep_complete_session_traces(tracing, tmp_path, s
         spans = tracer._inmemory_exporter._exporter.get_finished_spans(session_id)
         model_spans = [s for s in spans if s.name == "call_llm"]
         assert len(model_spans) == 2
+        choices = [
+            e.attributes
+            for s in model_spans
+            for e in s.events
+            if e.name == "gen_ai.choice"
+        ]
+        assert len(choices) == 2
+        assert any(
+            c.get("message.tool_calls.0.function.name") == "echo" for c in choices
+        )
+        assert any(c.get("message.content") == "done" for c in choices)
         roots = [s for s in spans if s.attributes.get("gen_ai.span.kind") == "workflow"]
         assert len(roots) == 1
         assert roots[0].attributes["gen_ai.usage.total_tokens"] == 10
@@ -342,15 +375,20 @@ class _WaitingModel(BaseLlm):
     entered: asyncio.Event
 
     async def generate_content_async(self, llm_request, stream=False):
+        if stream:
+            yield LlmResponse(
+                content=types.ModelContent(parts=[types.Part(text="working")]),
+                partial=True,
+            )
         self.entered.set()
         await asyncio.Event().wait()
-        yield LlmResponse()
 
 
 @pytest.mark.asyncio
 async def test_closed_stream_ends_spans_and_restores_context(tracing, caplog):
     tracer, exported = tracing
-    runner = _runner(_ToolModel(model="local"), tracer)
+    # The runner may fetch ahead. Keep the model from finishing before aclose().
+    runner = _runner(_WaitingModel(model="local", entered=asyncio.Event()), tracer)
     await runner.session_service.create_session(
         app_name=runner.app_name, user_id="test-user", session_id="closed"
     )
@@ -367,19 +405,18 @@ async def test_closed_stream_ends_spans_and_restores_context(tracing, caplog):
         await events.aclose()
         await runner.close()
     assert context_api.get_current() == before
-    names = [s.name for s in exported.get_finished_spans()]
-    assert "call_llm" in names
-    assert any(name.startswith("invoke_agent") for name in names)
+    _assert_interrupted_stream(exported)
     assert "Failed to detach context" not in caplog.text
 
 
 @pytest.mark.asyncio
-async def test_cancelled_run_ends_spans_and_restores_context(tracing, caplog):
+@pytest.mark.parametrize("stream", [False, True])
+async def test_cancelled_run_ends_spans_and_restores_context(tracing, caplog, stream):
     tracer, exported = tracing
     entered = asyncio.Event()
     runner = _runner(_WaitingModel(model="local", entered=entered), tracer)
     before = context_api.get_current()
-    task = asyncio.create_task(_run(runner, "cancelled"))
+    task = asyncio.create_task(_run(runner, "cancelled", stream=stream))
     try:
         await asyncio.wait_for(entered.wait(), timeout=10)
         task.cancel()
@@ -390,6 +427,8 @@ async def test_cancelled_run_ends_spans_and_restores_context(tracing, caplog):
         await asyncio.gather(task, return_exceptions=True)
         await runner.close()
     assert context_api.get_current() == before
+    if stream:
+        _assert_interrupted_stream(exported)
     names = [s.name for s in exported.get_finished_spans()]
     assert "call_llm" in names
     assert any(name.startswith("invoke_agent") for name in names)

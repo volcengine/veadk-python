@@ -15,6 +15,9 @@
 import json
 from dataclasses import dataclass
 
+import pytest
+from google.adk.models.llm_response import LlmResponse
+from google.genai import types
 from opentelemetry import context as context_api
 from opentelemetry.sdk import trace as trace_sdk
 
@@ -181,6 +184,60 @@ def test_trace_call_llm_records_request_events_once_per_span(monkeypatch):
         assert _event_count(span, "gen_ai.system.message") == 1
         assert _event_count(span, "gen_ai.user.message") == 1
         assert _event_count(span, "gen_ai.choice") == 2
+
+
+def test_stream_records_only_the_complete_response(monkeypatch):
+    monkeypatch.setenv("OBSERVABILITY_OPENTELEMETRY_TRACE_CONTENT", "true")
+    request = _FakeLlmRequest()
+    context = _FakeInvocationContext()
+    with _start_test_span("call_llm") as span:
+        # Older ADK versions call the hook on every fragment.
+        for text in ("Hel", "lo"):
+            response = LlmResponse(
+                partial=True,
+                content=types.ModelContent(parts=[types.Part(text=text)]),
+            )
+            telemetry.trace_call_llm(context, "event-id", request, response)
+
+        assert span.attributes["gen_ai.prompt.0.content"] == "user secret"
+        assert "gen_ai.choice" not in _event_names(span)
+        assert not any(k.startswith("gen_ai.completion.") for k in span.attributes)
+
+        final = LlmResponse(
+            partial=False,
+            content=types.ModelContent(parts=[types.Part(text="Hello")]),
+        )
+        telemetry.trace_call_llm(context, "event-id", request, final)
+        assert _event_count(span, "gen_ai.user.message") == 1
+        (choice,) = [e for e in span.events if e.name == "gen_ai.choice"]
+        assert choice.attributes["message.content"] == "Hello"
+        assert span.attributes["gen_ai.completion.0.content"] == "Hello"
+
+
+@pytest.mark.parametrize(
+    "response",
+    [
+        LlmResponse(partial=True, content=types.ModelContent(parts=["unfinished"])),
+        LlmResponse(interrupted=True, content=types.ModelContent(parts=["unfinished"])),
+        LlmResponse(partial=False),
+        LlmResponse(error_code="unavailable", content=types.Content(parts=[])),
+    ],
+    ids=["partial", "interrupted", "usage-only", "error"],
+)
+def test_incomplete_or_empty_response_keeps_input_and_usage(monkeypatch, response):
+    monkeypatch.setenv("OBSERVABILITY_OPENTELEMETRY_TRACE_CONTENT", "true")
+    response.usage_metadata = types.GenerateContentResponseUsageMetadata(
+        total_token_count=5
+    )
+    with _start_test_span("call_llm") as span:
+        telemetry.trace_call_llm(
+            _FakeInvocationContext(), "event-id", _FakeLlmRequest(), response
+        )
+        assert span.attributes["gen_ai.usage.total_tokens"] == 5
+        assert span.attributes["gen_ai.prompt.0.content"] == "user secret"
+        assert _event_count(span, "gen_ai.user.message") == 1
+        assert "gen_ai.choice" not in _event_names(span)
+        assert not any(k.startswith("gen_ai.completion.") for k in span.attributes)
 
 
 def test_trace_call_llm_request_sentinel_does_not_require_system_event(monkeypatch):
