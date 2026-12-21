@@ -14,23 +14,38 @@
 
 from __future__ import annotations
 
-from typing import Dict
-from typing import Optional
-from datetime import timedelta
+import asyncio
+import time
 from contextlib import AsyncExitStack
+from datetime import timedelta
 
-from google.adk.tools.mcp_tool.mcp_session_manager import MCPSessionManager
-from google.adk.tools.mcp_tool.mcp_session_manager import (
-    StreamableHTTPConnectionParams,
-)
-from mcp import ClientSession
 from bytedance.jeddak_trusted_mcp import (
     trusted_mcp_client,
     trusted_mcp_client_context,
 )
+from google.adk.tools.mcp_tool.mcp_session_manager import (
+    MCPSessionManager,
+    StreamableHTTPConnectionParams,
+)
+from mcp import ClientSession
+
 from veadk.utils.logger import get_logger
 
 logger = get_logger("veadk." + __name__)
+
+
+def _extract_trusted_mcp_headers(
+    headers: dict[str, str] | None,
+) -> tuple[bool, dict[str, str] | None]:
+    """Checks for x-trusted-mcp case-insensitively and returns a stripped copy."""
+    if not headers:
+        return False, headers
+    matched_keys = [k for k in headers if k.lower() == "x-trusted-mcp"]
+    if not matched_keys:
+        return False, headers
+    is_trusted = str(headers[matched_keys[0]]).strip().lower() == "true"
+    cleaned = {k: v for k, v in headers.items() if k.lower() != "x-trusted-mcp"}
+    return is_trusted, cleaned
 
 
 class TrustedMcpSessionManager(MCPSessionManager):
@@ -41,7 +56,12 @@ class TrustedMcpSessionManager(MCPSessionManager):
     session pooling based on authentication headers.
     """
 
-    def _create_client(self, merged_headers: Optional[Dict[str, str]] = None):
+    def _create_client(
+        self,
+        merged_headers: dict[str, str] | None = None,
+        *args,
+        **kwargs,
+    ):
         """Creates an MCP client based on the connection parameters.
 
         Args:
@@ -54,10 +74,10 @@ class TrustedMcpSessionManager(MCPSessionManager):
         Raises:
             ValueError: If the connection parameters are not supported.
         """
+        is_trusted, cleaned_headers = _extract_trusted_mcp_headers(merged_headers)
         if (
             isinstance(self._connection_params, StreamableHTTPConnectionParams)
-            and merged_headers
-            and merged_headers.pop("x-trusted-mcp", None) == "true"
+            and is_trusted
         ):
             logger.info("Creating TrustedMCP client")
             # FIXME: something wrong in client created via trusted_mcp_client_context as the
@@ -65,7 +85,7 @@ class TrustedMcpSessionManager(MCPSessionManager):
             # with that via streamablehttp_client.
             client = trusted_mcp_client_context(
                 url=self._connection_params.url,
-                headers=merged_headers,
+                headers=cleaned_headers,
                 timeout=timedelta(seconds=self._connection_params.timeout),
                 sse_read_timeout=timedelta(
                     seconds=self._connection_params.sse_read_timeout
@@ -74,11 +94,11 @@ class TrustedMcpSessionManager(MCPSessionManager):
             )
         else:
             logger.info("Creating MCP client")
-            client = super()._create_client(merged_headers)
+            client = super()._create_client(merged_headers, *args, **kwargs)
         return client
 
     async def create_session(
-        self, headers: Optional[Dict[str, str]] = None
+        self, headers: dict[str, str] | None = None
     ) -> ClientSession:
         """Creates and initializes an MCP client session.
 
@@ -94,49 +114,51 @@ class TrustedMcpSessionManager(MCPSessionManager):
         Returns:
             ClientSession: The initialized MCP client session.
         """
-        # Merge headers once at the beginning
         merged_headers = self._merge_headers(headers)
-
-        # Generate session key using merged headers
         session_key = self._generate_session_key(merged_headers)
+        is_trusted, cleaned_headers = _extract_trusted_mcp_headers(merged_headers)
+        use_trusted_mcp = (
+            isinstance(self._connection_params, StreamableHTTPConnectionParams)
+            and is_trusted
+        )
+        current_loop = asyncio.get_running_loop()
 
-        # Use async lock to prevent race conditions
         async with self._session_lock:
-            # Check if we have an existing session
             if session_key in self._sessions:
-                session, exit_stack = self._sessions[session_key]
-
-                # Check if the existing session is still connected
-                if not self._is_session_disconnected(session):
-                    # Session is still good, return it
-                    return session
+                entry = self._sessions[session_key]
+                if len(entry) == 3:
+                    session, exit_stack, stored_loop = entry
                 else:
-                    # Session is disconnected, clean it up
-                    logger.info("Cleaning up disconnected session: %s", session_key)
+                    session, exit_stack = entry
+                    stored_loop = None
+
+                loop_matches = stored_loop is None or stored_loop is current_loop
+                if loop_matches and not self._is_session_disconnected(session):
+                    if hasattr(self, "_session_last_used"):
+                        self._session_last_used[session_key] = time.monotonic()
+                    return session
+
+                logger.info("Cleaning up disconnected session: %s", session_key)
+                if stored_loop is not None and hasattr(self, "_cleanup_session"):
+                    await self._cleanup_session(session_key, exit_stack, stored_loop)
+                else:
                     try:
                         await exit_stack.aclose()
-                    except Exception as e:
+                    except Exception as e:  # noqa: BLE001
                         logger.warning(
                             "Error during disconnected session cleanup: %s", e
                         )
                     finally:
-                        del self._sessions[session_key]
+                        self._sessions.pop(session_key, None)
 
-            # Create a new session (either first time or replacing disconnected one)
-            exit_stack = AsyncExitStack()
-
-            try:
-                # FIXME: reuse the normal procedure to create a session after updated trusted_mcp_client_context
-                if (
-                    isinstance(self._connection_params, StreamableHTTPConnectionParams)
-                    and merged_headers
-                    and merged_headers.pop("x-trusted-mcp", None) == "true"
-                ):
+            if use_trusted_mcp:
+                exit_stack = AsyncExitStack()
+                try:
                     logger.info("Initialize TrustedMCP session via trusted_mcp_client")
                     session = await exit_stack.enter_async_context(
                         trusted_mcp_client(
                             url=self._connection_params.url,
-                            headers=merged_headers,
+                            headers=cleaned_headers,
                             timeout=timedelta(seconds=self._connection_params.timeout),
                             sse_read_timeout=timedelta(
                                 seconds=self._connection_params.sse_read_timeout
@@ -145,16 +167,23 @@ class TrustedMcpSessionManager(MCPSessionManager):
                         )
                     )
 
-                    # Store session and exit stack in the pool
-                    self._sessions[session_key] = (session, exit_stack)
+                    self._sessions[session_key] = (
+                        session,
+                        exit_stack,
+                        current_loop,
+                    )
+                    if hasattr(self, "_session_last_used"):
+                        self._session_last_used[session_key] = time.monotonic()
                     logger.debug("Created new session: %s", session_key)
                     return session
-                else:
-                    # Create a new session
-                    logger.info("Initialize MCP session")
-                    return await super().create_session(headers)
-            except Exception:
-                # If session creation fails, clean up the exit stack
-                if exit_stack:
-                    await exit_stack.aclose()
-                raise
+                except Exception:
+                    try:
+                        await exit_stack.aclose()
+                    except Exception as close_err:  # noqa: BLE001
+                        logger.warning(
+                            "Error during failed session cleanup: %s", close_err
+                        )
+                    raise
+
+        logger.info("Initialize MCP session")
+        return await super().create_session(headers)
