@@ -295,6 +295,83 @@ def test_callback_thoughts_are_not_stream_fragments(legacy_litellm, source):
     assert choice.attributes["message.parts.2.text"] == "ok"
 
 
+@pytest.mark.parametrize("replacement", ["X", "B"])
+def test_replaced_middle_thought_keeps_original_boundaries(legacy_litellm, replacement):
+    parts = [types.Part(thought=True, text=t) for t in "ABC"]
+    with _start_test_span("call_llm") as span:
+        for part in parts:
+            delta = LlmResponse(partial=True, content=types.ModelContent(parts=[part]))
+            telemetry.trace_call_llm(legacy_litellm, "id", _FakeLlmRequest(), delta)
+        parts[1] = types.Part(thought=True, text=replacement)
+        final = LlmResponse(partial=False, content=types.ModelContent(parts=parts))
+        telemetry.trace_call_llm(legacy_litellm, "id", _FakeLlmRequest(), final)
+    assert span.attributes["gen_ai.completion.0.content"] == "A"
+    assert span.attributes["gen_ai.completion.1.content"] == replacement
+    assert span.attributes["gen_ai.completion.2.content"] == "C"
+
+
+@pytest.mark.parametrize("case", ["edited", "duplicate", "long_history"])
+def test_replay_requires_unique_unmodified_thoughts(legacy_litellm, monkeypatch, case):
+    context = legacy_litellm
+    context.session = _FakeSession()
+    context.session.events = []
+    parts = [types.Part(thought=True, text=t) for t in "ABC"]
+    final = types.ModelContent(parts=parts)
+    request = LlmRequest(contents=[])
+    with _start_test_span("invoke_agent") as parent:
+        token = context_api.attach(
+            context_api.set_value("agent_run_span_instance", parent)
+        )
+        try:
+            with _start_test_span("call_llm") as span:
+                for part in parts:
+                    delta = LlmResponse(
+                        partial=True, content=types.ModelContent(parts=[part])
+                    )
+                    telemetry.trace_call_llm(context, "id", request, delta)
+                response = LlmResponse(partial=False, content=final)
+                telemetry.trace_call_llm(context, "id", request, response)
+            assert span.attributes["gen_ai.completion.0.content"] == "ABC"
+        finally:
+            context_api.detach(token)
+
+    # An after-model callback can edit the recorded turn before ADK replays it.
+    if case == "edited":
+        final.parts[1] = types.Part(thought=True, text="X")
+    events = [Event(id="id", author="agent", content=final)]
+    if case == "long_history":
+        for i in range(127):
+            other = types.ModelContent(
+                parts=[types.Part(thought=True, text=t) for t in ("A", str(i), "C")]
+            )
+            events.append(Event(id=str(i), author="agent", content=other))
+    context.session.events = events
+    request.contents = [e.content.model_copy(deep=True) for e in events]
+    if case == "duplicate":
+        # A before-model callback inserted an equal example into the request.
+        request.contents.append(final.model_copy(deep=True))
+
+    comparisons = 0
+    equal = types.Part.__eq__
+
+    def count_equal(self, other):
+        nonlocal comparisons
+        comparisons += 1
+        return equal(self, other)
+
+    monkeypatch.setattr(types.Part, "__eq__", count_equal)
+    traced = telemetry._trace_litellm_history(
+        context, request, getattr(parent, telemetry._STREAMED_REPLIES_ATTR)
+    )
+    if case == "long_history":
+        # Bound comparisons, not wall time, so slow test hosts are reliable.
+        assert comparisons <= 3 * len(events)
+        assert traced.contents[0].parts[0].text == "ABC"
+        assert len(traced.contents[1].parts) == 3
+    else:
+        assert traced is request
+
+
 def test_replayed_thoughts_match_only_the_traced_model_reply(
     legacy_litellm, monkeypatch
 ):

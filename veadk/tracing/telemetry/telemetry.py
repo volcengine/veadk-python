@@ -12,7 +12,8 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
-from typing import Any, NamedTuple
+from collections.abc import Iterable
+from typing import Any
 from weakref import ReferenceType, ref
 
 from google.adk.agents.invocation_context import InvocationContext
@@ -180,19 +181,16 @@ def _is_incomplete_response(response: LlmResponse) -> bool:
     )
 
 
-class _StreamedThoughts(NamedTuple):
-    """Identify the observed range without buffering a reference per token."""
+_StreamedThoughts = list[ReferenceType[types.Part]]
 
-    first: ReferenceType[types.Part]
-    last: ReferenceType[types.Part]
-    count: int
 
-    def matches(self, parts: list[types.Part]) -> bool:
-        return (
-            2 <= self.count <= len(parts)
-            and self.first() is parts[0]
-            and self.last() is parts[self.count - 1]
-        )
+def _matches_streamed_thoughts(
+    streamed: _StreamedThoughts, parts: list[types.Part]
+) -> bool:
+    # Callbacks can replace even a single interior part with an equal copy.
+    return 2 <= len(streamed) <= len(parts) and all(
+        observed() is parts[i] for i, observed in enumerate(streamed)
+    )
 
 
 def _merge_thought_prefix(content: types.Content, count: int) -> types.Content:
@@ -230,27 +228,23 @@ def _trace_litellm_response(
     # A callback can supply a different reply even after a partial was seen.
     streamed = getattr(span, _STREAMED_THOUGHTS_ATTR, None)
     if response.partial is True:
-        if streamed is None and not (
-            Version("2.7.0") <= adk_compat.get_adk_version() < Version("2.10.0")
-        ):
-            return response
-        streamed = _StreamedThoughts(
-            streamed.first if streamed else ref(content.parts[0]),
-            ref(content.parts[-1]),
-            (streamed.count if streamed else 0) + len(content.parts),
-        )
-        setattr(span, _STREAMED_THOUGHTS_ATTR, streamed)
+        if streamed is None:
+            if not Version("2.7.0") <= adk_compat.get_adk_version() < Version("2.10.0"):
+                return response
+            streamed = []
+            setattr(span, _STREAMED_THOUGHTS_ATTR, streamed)
+        streamed.extend(map(ref, content.parts))
         return response
     if (
         response.partial is not False
         or streamed is None
-        or not streamed.matches(content.parts)
+        or not _matches_streamed_thoughts(streamed, content.parts)
         or not content.parts[1].thought
         or not isinstance(getattr(context.agent, "canonical_model", None), LiteLlm)
     ):
         return response
 
-    traced = _merge_thought_prefix(content, streamed.count)
+    traced = _merge_thought_prefix(content, len(streamed))
     if traced is content:
         return response
     agent_span = get_value("agent_run_span_instance")
@@ -263,6 +257,29 @@ def _trace_litellm_response(
     return response.model_copy(update={"content": traced})
 
 
+def _unique_thought_messages(
+    contents: Iterable[types.Content | None],
+) -> dict[tuple, int | None]:
+    """Index possible replays and mark repeated keys as ambiguous."""
+    index: dict[tuple, int | None] = {}
+    for i, content in enumerate(contents):
+        if (
+            not content
+            or content.role != "model"
+            or not content.parts
+            or not content.parts[0].thought
+        ):
+            continue
+        # Avoid serializing tool arguments or media. Verify the complete parts
+        # below before using a unique match.
+        key = tuple(
+            (call.id, call.name) if (call := part.function_call) else part.text
+            for part in content.parts
+        )
+        index[key] = None if key in index else i
+    return index
+
+
 def _trace_litellm_history(
     context: InvocationContext,
     request: LlmRequest,
@@ -271,29 +288,25 @@ def _trace_litellm_history(
     """Apply the same trace representation to replays in this agent run."""
     # ADK copies each Part into the request without its source event ID.
     # Match back to the session and leave ambiguous or replaced replies alone.
-    events: dict[int, list[tuple[str, list[types.Part]]]] = {}
-    for event in context.session.events:
-        content = event.content
-        if (
-            content
-            and content.role == "model"
-            and content.parts
-            and content.parts[0].thought
-        ):
-            events.setdefault(len(content.parts), []).append((event.id, content.parts))
+    events = context.session.events
+    session_index = _unique_thought_messages(event.content for event in events)
+    request_index = _unique_thought_messages(request.contents)
     contents = list(request.contents)
     changed = False
-    for index, content in enumerate(contents):
-        if content.role != "model" or not content.parts or not content.parts[0].thought:
+    for key, index in request_index.items():
+        event_index = session_index.get(key)
+        if index is None or event_index is None:
             continue
-        candidates = events.get(len(content.parts), [])
-        matches = [(eid, parts) for eid, parts in candidates if parts == content.parts]
-        if len(matches) != 1:
-            continue
-        event_id, parts = matches[0]
-        streamed = replies.get(event_id)
-        if streamed is not None and streamed.matches(parts):
-            contents[index] = _merge_thought_prefix(content, streamed.count)
+        event = events[event_index]
+        streamed = replies.get(event.id)
+        parts = event.content.parts if event.content else None
+        if (
+            streamed
+            and parts
+            and _matches_streamed_thoughts(streamed, parts)
+            and parts == contents[index].parts
+        ):
+            contents[index] = _merge_thought_prefix(contents[index], len(streamed))
             changed = True
     return request.model_copy(update={"contents": contents}) if changed else request
 
