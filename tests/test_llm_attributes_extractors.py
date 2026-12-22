@@ -21,15 +21,214 @@ from google.adk.models.llm_request import LlmRequest
 from google.adk.models.llm_response import LlmResponse
 from google.adk.tools.function_tool import FunctionTool
 from google.genai import types
-from opentelemetry.sdk.trace import TracerProvider
+from opentelemetry.sdk.trace import SpanLimits, TracerProvider
 
 from veadk.tracing.telemetry.attributes.extractors.llm_attributes_extractors import (
+    llm_gen_ai_choice,
+    llm_gen_ai_messages,
     llm_gen_ai_request_functions,
     llm_gen_ai_usage_cache_creation_input_tokens,
     llm_gen_ai_usage_cache_read_input_tokens,
     llm_gen_ai_usage_output_tokens,
 )
 from veadk.tracing.telemetry.attributes.extractors.types import ExtractorResponse
+
+
+def _model_events(parts, limit=128):
+    content = types.ModelContent(parts=parts)
+    params = SimpleNamespace(
+        llm_response=LlmResponse(content=content),
+        llm_request=LlmRequest(contents=[content]),
+    )
+    provider = TracerProvider(span_limits=SpanLimits(max_event_attributes=limit))
+    try:
+        with provider.get_tracer(__name__).start_as_current_span("call_llm") as span:
+            ExtractorResponse.update_span(
+                span, "gen_ai.choice", llm_gen_ai_choice(params)
+            )
+            ExtractorResponse.update_span(
+                span, "gen_ai.messages", llm_gen_ai_messages(params)
+            )
+        return {e.name: dict(e.attributes) for e in span.events}
+    finally:
+        provider.shutdown()
+
+
+@pytest.mark.parametrize(
+    "part,kind,mime",
+    [
+        (
+            types.Part.from_bytes(data=b"image", mime_type="image/png"),
+            "image",
+            "image/png",
+        ),
+        (
+            types.Part.from_bytes(data=b"audio", mime_type="audio/wav"),
+            "audio",
+            "audio/wav",
+        ),
+        (
+            types.Part.from_uri(file_uri="gs://example/clip", mime_type="video/mp4"),
+            "video",
+            "video/mp4",
+        ),
+        (
+            types.Part.from_uri(
+                file_uri="gs://example/doc", mime_type="application/pdf"
+            ),
+            "file",
+            "application/pdf",
+        ),
+        (types.Part(inline_data=types.Blob(data=b"data")), "file", None),
+        (
+            types.Part(executable_code=types.ExecutableCode(code="print(42)")),
+            "executable_code",
+            None,
+        ),
+        (
+            types.Part(code_execution_result=types.CodeExecutionResult(output="42")),
+            "code_execution_result",
+            None,
+        ),
+        (
+            types.Part(
+                code_execution_result=types.CodeExecutionResult(
+                    outcome=types.Outcome.OUTCOME_OK, output=""
+                )
+            ),
+            "code_execution_result",
+            None,
+        ),
+        (
+            types.Part(
+                function_response=types.FunctionResponse(
+                    name="stream", response={}, will_continue=False
+                )
+            ),
+            "function_response",
+            None,
+        ),
+        (
+            types.Part(
+                function_response=types.FunctionResponse(
+                    name="image",
+                    parts=[
+                        types.FunctionResponsePart.from_bytes(
+                            data=b"abc", mime_type="image/png"
+                        )
+                    ],
+                )
+            ),
+            "function_response",
+            None,
+        ),
+        (
+            types.Part(tool_call=types.ToolCall(id="server-call")),
+            "server_tool_call",
+            None,
+        ),
+        (
+            types.Part(tool_response=types.ToolResponse(response={"output": "42"})),
+            "server_tool_response",
+            None,
+        ),
+    ],
+)
+def test_non_text_choice_and_history_only_describe_the_payload(part, kind, mime):
+    events = _model_events([part])
+    expected = {"role": "model", "parts.0.type": kind}
+    if mime:
+        expected["parts.0.mime_type"] = mime
+    assert events["gen_ai.choice"] == {
+        f"message.{key}": value for key, value in expected.items()
+    }
+    assert events["gen_ai.assistant.message"] == expected
+
+
+@pytest.mark.parametrize(
+    "part",
+    [
+        types.Part(),
+        types.Part(text="", thought_signature=b"signature"),
+        types.Part(inline_data=types.Blob(mime_type="image/png")),
+        types.Part(file_data=types.FileData(mime_type="application/pdf")),
+        types.Part(
+            executable_code=types.ExecutableCode(
+                code="", language=types.Language.PYTHON
+            )
+        ),
+        types.Part(code_execution_result=types.CodeExecutionResult()),
+        types.Part(code_execution_result=types.CodeExecutionResult(output=None)),
+        types.Part(code_execution_result=types.CodeExecutionResult(output="")),
+        types.Part(
+            code_execution_result=types.CodeExecutionResult(
+                outcome=types.Outcome.OUTCOME_UNSPECIFIED
+            )
+        ),
+        types.Part(function_response=types.FunctionResponse(response=None)),
+        types.Part(
+            function_response=types.FunctionResponse(
+                name="image",
+                parts=[
+                    types.FunctionResponsePart(
+                        inline_data=types.FunctionResponseBlob(mime_type="image/png")
+                    )
+                ],
+            )
+        ),
+        types.Part(tool_call=types.ToolCall(id="", args=None)),
+        types.Part(tool_response=types.ToolResponse(response=None)),
+    ],
+)
+def test_metadata_without_a_payload_is_not_a_choice(part):
+    events = _model_events([part])
+    assert "gen_ai.choice" not in events
+    assert "parts.0.type" not in events["gen_ai.assistant.message"]
+
+
+@pytest.mark.skipif(
+    "audio_transcription" not in types.Part.model_fields,
+    reason="This google-genai version has no audio transcription parts",
+)
+@pytest.mark.parametrize(
+    "transcription,has_payload",
+    [
+        ({"text": ""}, False),
+        ({"text": None, "finished": True}, False),
+        ({"text": "hello"}, True),
+        ({"words": [{"word": ""}]}, False),
+        ({"words": [{"word": "hello"}]}, True),
+    ],
+)
+def test_transcription_choice_requires_content(transcription, has_payload):
+    if "words" in transcription and "words" not in types.Transcription.model_fields:
+        pytest.skip("This google-genai version has no word-level transcriptions")
+    part = types.Part(audio_transcription=types.Transcription(**transcription))
+    events = _model_events([part])
+    if has_payload:
+        assert events["gen_ai.choice"] == {
+            "message.role": "model",
+            "message.parts.0.type": "audio_transcription",
+        }
+    else:
+        assert "gen_ai.choice" not in events
+
+
+@pytest.mark.parametrize("count", [31, 32, 33])
+@pytest.mark.parametrize("limit", [128, 4096])
+def test_tool_event_attribute_limits_apply_equally_to_choice_and_history(count, limit):
+    calls = [
+        types.Part(function_call=types.FunctionCall(id=str(i), name="search", args={}))
+        for i in range(count)
+    ]
+    events = _model_events(calls, limit)
+    choice = {k.removeprefix("message."): v for k, v in events["gen_ai.choice"].items()}
+    assert len(choice) == min(limit, 1 + 4 * count)
+    assert choice == events["gen_ai.assistant.message"]
+    if limit >= 1 + 4 * count:
+        assert choice["role"] == "model"
+        for index in range(count):
+            assert choice[f"tool_calls.{index}.id"] == str(index)
 
 
 def test_request_functions_reuses_adk_request_declaration(monkeypatch):
