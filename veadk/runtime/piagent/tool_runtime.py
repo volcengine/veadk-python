@@ -29,7 +29,11 @@ from typing import Any
 
 from typing_extensions import Self
 
-from veadk.runtime.piagent.tools_bridge import PiToolBundle, PiToolSpec
+from veadk.runtime.piagent.tools_bridge import (
+    MAX_TOOL_RESULT_BYTES,
+    PiToolBundle,
+    PiToolSpec,
+)
 from veadk.utils.logger import get_logger
 
 logger = get_logger(__name__)
@@ -235,7 +239,7 @@ def _tool_result_to_pi_result(value: Any) -> dict[str, Any]:
     if isinstance(value, dict) and isinstance(value.get("content"), list):
         result = dict(value)
         result.setdefault("details", {})
-        return result
+        return _cap_pi_tool_result(result)
 
     if isinstance(value, str):
         text = value
@@ -247,9 +251,122 @@ def _tool_result_to_pi_result(value: Any) -> dict[str, Any]:
         except Exception:  # noqa: BLE001
             text = str(value)
 
-    return {
-        "content": [{"type": "text", "text": text}],
-        "structuredContent": structured,
+    return _cap_pi_tool_result(
+        {
+            "content": [{"type": "text", "text": text}],
+            "structuredContent": structured,
+            "details": {},
+            "isError": bool(isinstance(value, dict) and value.get("isError")),
+        }
+    )
+
+
+def _json_size(value: Any) -> int:
+    return len(
+        json.dumps(
+            value,
+            ensure_ascii=False,
+            separators=(",", ":"),
+            default=str,
+        ).encode("utf-8")
+    )
+
+
+def _fit_json_text(text: str, max_json_bytes: int) -> str:
+    """Return a prefix whose JSON-encoded UTF-8 form fits the byte budget."""
+    if max_json_bytes <= 0:
+        return ""
+    if len(json.dumps(text, ensure_ascii=False).encode("utf-8")) <= max_json_bytes:
+        return text
+    suffix = "\n...[truncated]"
+    if len(json.dumps(suffix, ensure_ascii=False).encode("utf-8")) > max_json_bytes:
+        return ""
+    # JSON escaping never shrinks text, so a longer prefix cannot fit.
+    text = text[:max_json_bytes]
+    low, high = 0, len(text)
+    best = ""
+    while low <= high:
+        middle = (low + high) // 2
+        candidate = text[:middle] + suffix
+        if (
+            len(json.dumps(candidate, ensure_ascii=False).encode("utf-8"))
+            <= max_json_bytes
+        ):
+            best = candidate
+            low = middle + 1
+        else:
+            high = middle - 1
+    return best
+
+
+def _cap_pi_tool_result(
+    result: dict[str, Any],
+    *,
+    max_bytes: int = MAX_TOOL_RESULT_BYTES,
+) -> dict[str, Any]:
+    """Keep a Pi tool result within the JSONL bridge size budget."""
+    if _json_size(result) <= max_bytes:
+        return result
+
+    is_error = result.get("isError", False)
+    content = result.get("content")
+    text_parts: list[str] = []
+    non_text_parts: list[Any] = []
+    if isinstance(content, list):
+        for part in content:
+            if (
+                isinstance(part, dict)
+                and part.get("type") == "text"
+                and isinstance(part.get("text"), str)
+            ):
+                text_parts.append(part["text"])
+            else:
+                non_text_parts.append(part)
+
+    kept_parts: list[Any] = []
+    kept_bytes = 0
+    for part in non_text_parts:
+        # Keep small images and other non-text parts while reserving most of
+        # the budget for the model-visible text.
+        part_bytes = _json_size(part)
+        if kept_bytes + part_bytes <= max_bytes // 2:
+            kept_parts.append(part)
+            kept_bytes += part_bytes
+        else:
+            text_parts.append("[non-text tool result truncated]")
+
+    text = "\n\n".join(text_parts)
+    if not text:
+        structured = result.get("structuredContent")
+        if structured is None:
+            text = "[tool result truncated]"
+        else:
+            text = json.dumps(
+                structured,
+                ensure_ascii=False,
+                separators=(",", ":"),
+                default=str,
+            )
+
+    bounded = {
+        "content": [*kept_parts, {"type": "text", "text": ""}],
+        "structuredContent": {"truncated": True},
         "details": {},
-        "isError": bool(isinstance(value, dict) and value.get("isError")),
+        "isError": is_error,
     }
+    text_budget = max_bytes - _json_size(bounded) + 2
+    if text_budget > 0:
+        bounded["content"][-1]["text"] = _fit_json_text(text, text_budget)
+        if _json_size(bounded) <= max_bytes:
+            return bounded
+
+    fallback = {
+        "content": [{"type": "text", "text": ""}],
+        "structuredContent": {"truncated": True},
+        "details": {},
+        "isError": is_error,
+    }
+    fallback_budget = max_bytes - _json_size(fallback) + 2
+    if fallback_budget > 0:
+        fallback["content"][0]["text"] = _fit_json_text(text, fallback_budget)
+    return fallback

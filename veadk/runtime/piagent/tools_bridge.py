@@ -44,7 +44,7 @@ Executor = Callable[[dict[str, Any], str], Awaitable[Any]]
 TRANSFERRED_STATUS = "transferred"
 
 _TOOL_NAME_RE = re.compile(r"^[A-Za-z_][A-Za-z0-9_]{0,63}$")
-_MAX_TOOL_RESULT_CHARS = 20000
+MAX_TOOL_RESULT_BYTES = 32 * 1024
 _PI_RESERVED_TOOL_NAMES = {"read", "bash", "edit", "write", "grep", "find", "ls"}
 
 
@@ -531,19 +531,27 @@ def _set_default_attr(
 
 def _coerce_tool_result(result: Any) -> Any:
     if isinstance(result, str):
-        return _truncate(result)
+        return _truncate_utf8(result, MAX_TOOL_RESULT_BYTES)
     try:
         if hasattr(result, "model_dump"):
             result = result.model_dump()
     except Exception:  # noqa: BLE001
-        return _truncate(str(result))
+        return _truncate_utf8(str(result), MAX_TOOL_RESULT_BYTES)
     return result
 
 
-def _truncate(text: str) -> str:
-    if len(text) <= _MAX_TOOL_RESULT_CHARS:
+def _truncate_utf8(text: str, max_bytes: int) -> str:
+    """Truncate text to a UTF-8 byte budget without splitting a code point."""
+    if max_bytes <= 0:
+        return ""
+    encoded = text.encode("utf-8")
+    if len(encoded) <= max_bytes:
         return text
-    return text[:_MAX_TOOL_RESULT_CHARS] + "\n...[truncated]"
+    marker = "\n...[truncated]"
+    marker_bytes = len(marker.encode("utf-8"))
+    if max_bytes <= marker_bytes:
+        return encoded[:max_bytes].decode("utf-8", errors="ignore")
+    return encoded[: max_bytes - marker_bytes].decode("utf-8", errors="ignore") + marker
 
 
 def _pi_tool_name(original_name: str, seen: set[str]) -> str:
