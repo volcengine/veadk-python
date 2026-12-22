@@ -16,6 +16,7 @@
 
 import asyncio
 import json
+from contextlib import nullcontext
 from pathlib import Path
 from types import SimpleNamespace
 from unittest.mock import Mock
@@ -23,6 +24,8 @@ from unittest.mock import Mock
 import pytest
 from google.adk.agents.run_config import RunConfig, StreamingMode
 from google.adk.models.base_llm import BaseLlm
+from google.adk.models.lite_llm import LiteLlm
+from google.adk.models.llm_request import LlmRequest
 from google.adk.models.llm_response import LlmResponse
 from google.adk.runners import InMemoryRunner
 from google.genai import types
@@ -33,6 +36,7 @@ from opentelemetry.sdk.trace import TracerProvider
 from opentelemetry.sdk.trace.export import SimpleSpanProcessor
 from opentelemetry.sdk.trace.export.in_memory_span_exporter import InMemorySpanExporter
 from opentelemetry.util._once import Once
+from packaging.version import Version
 
 from veadk import Agent
 from veadk.config import settings
@@ -114,6 +118,67 @@ def test_tool_span_common_attributes_ignore_non_recording_parent_span():
         set_common_attributes_on_tool_span(current)
     finally:
         context_api.detach(token)
+
+
+@pytest.mark.parametrize("recording", ["neither", "invoke_agent", "call_llm"])
+def test_stream_keeps_non_recording_spans_stateless(monkeypatch, recording):
+    monkeypatch.setenv("OBSERVABILITY_OPENTELEMETRY_TRACE_CONTENT", "true")
+    monkeypatch.setattr(
+        telemetry.adk_compat, "get_adk_version", lambda: Version("2.7.1")
+    )
+    metrics = Mock()
+    monkeypatch.setattr(
+        telemetry.portal_metrics.portal_metric_recorder, "record_call_llm", metrics
+    )
+    # A disabled SDK can reuse INVALID_SPAN across unrelated requests.
+    shared = trace_api.NonRecordingSpan(trace_api.INVALID_SPAN_CONTEXT)
+    # Use a separate provider so processors cannot attach an implicit parent.
+    tracer = TracerProvider(shutdown_on_exit=False).get_tracer(__name__)
+
+    def span(name):
+        return tracer.start_span(name) if recording == name else nullcontext(shared)
+
+    context = SimpleNamespace(
+        agent=SimpleNamespace(
+            name="agent", canonical_model=LiteLlm(model="openai/test")
+        ),
+        app_name="app",
+        user_id="user",
+        invocation_id="invocation",
+        user_content=types.UserContent(parts=["run"]),
+        run_config=RunConfig(streaming_mode=StreamingMode.SSE),
+    )
+    for i in range(3):
+        context.session = SimpleNamespace(id=str(i), app_name="app", events=[])
+        request = LlmRequest(contents=[context.user_content])
+        parts = [types.Part(thought=True, text=t) for t in ("look", " up")]
+        with span("invoke_agent") as agent, span("call_llm") as call:
+            token = context_api.attach(
+                set_value(
+                    "agent_run_span_instance",
+                    agent,
+                    context=set_value("invocation_span_instance", shared),
+                )
+            )
+            try:
+                for part in parts:
+                    delta = LlmResponse(
+                        partial=True, content=types.ModelContent(parts=[part])
+                    )
+                    telemetry.trace_call_llm(context, str(i), request, delta, call)
+                final = LlmResponse(
+                    partial=False, content=types.ModelContent(parts=[*parts, "answer"])
+                )
+                telemetry.trace_call_llm(context, str(i), request, final, call)
+            finally:
+                context_api.detach(token)
+            if recording == "invoke_agent":
+                output = json.loads(agent.attributes["gen_ai.output"])
+                assert output["messages"][0]["parts"][-1]["content"] == "answer"
+            if recording == "call_llm":
+                assert call.attributes["gen_ai.completion.0.content"] == "look up"
+    assert metrics.call_count == 9
+    assert not [key for key in vars(shared) if key.startswith("_veadk_")]
 
 
 async def _run(runner, session_id, stream=False):

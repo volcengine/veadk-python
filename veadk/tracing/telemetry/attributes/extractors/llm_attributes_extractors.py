@@ -360,21 +360,42 @@ def _non_text_part_attributes(prefix: str, part: types.Part) -> dict[str, str]:
     elif (file := getattr(part, "file_data", None)) and file.file_uri:
         mime = file.mime_type
     else:
-        for kind in (
-            "executable_code",
-            "code_execution_result",
-            "function_response",
-            "tool_call",
-            "tool_response",
-            "audio_transcription",
+        key = f"{prefix}.type"
+        if (code := getattr(part, "executable_code", None)) and code.code:
+            return {key: "executable_code"}
+        if (result := getattr(part, "code_execution_result", None)) and (
+            result.output
+            or (result.outcome and result.outcome != types.Outcome.OUTCOME_UNSPECIFIED)
         ):
-            payload = getattr(part, kind, None)
-            if not payload or not payload.model_fields_set:
-                continue
-            # A bare tool_call block would be decoded as a client invocation.
-            if kind in ("tool_call", "tool_response"):
-                kind = f"server_{kind}"
-            return {f"{prefix}.type": kind}
+            return {key: "code_execution_result"}
+        # A streaming function can explicitly finish without any output.
+        if (response := getattr(part, "function_response", None)) and (
+            response.response
+            or response.will_continue is False
+            or any(
+                (item.inline_data and item.inline_data.data)
+                or (item.file_data and item.file_data.file_uri)
+                for item in response.parts or []
+            )
+        ):
+            return {key: "function_response"}
+        # A bare tool_call block would be decoded as a client invocation.
+        if (call := getattr(part, "tool_call", None)) and (
+            call.id
+            or call.args
+            or (
+                call.tool_type
+                and call.tool_type != types.ToolType.TOOL_TYPE_UNSPECIFIED
+            )
+        ):
+            return {key: "server_tool_call"}
+        if (tool := getattr(part, "tool_response", None)) and tool.response:
+            return {key: "server_tool_response"}
+        if (transcript := getattr(part, "audio_transcription", None)) and (
+            transcript.text
+            or any(word.word for word in getattr(transcript, "words", None) or [])
+        ):
+            return {key: "audio_transcription"}
         return {}
 
     media = (mime or "").partition("/")[0].lower()

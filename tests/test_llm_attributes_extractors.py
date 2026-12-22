@@ -91,6 +91,38 @@ def _model_events(parts, limit=128):
             None,
         ),
         (
+            types.Part(
+                code_execution_result=types.CodeExecutionResult(
+                    outcome=types.Outcome.OUTCOME_OK, output=""
+                )
+            ),
+            "code_execution_result",
+            None,
+        ),
+        (
+            types.Part(
+                function_response=types.FunctionResponse(
+                    name="stream", response={}, will_continue=False
+                )
+            ),
+            "function_response",
+            None,
+        ),
+        (
+            types.Part(
+                function_response=types.FunctionResponse(
+                    name="image",
+                    parts=[
+                        types.FunctionResponsePart.from_bytes(
+                            data=b"abc", mime_type="image/png"
+                        )
+                    ],
+                )
+            ),
+            "function_response",
+            None,
+        ),
+        (
             types.Part(tool_call=types.ToolCall(id="server-call")),
             "server_tool_call",
             None,
@@ -120,10 +152,66 @@ def test_non_text_choice_and_history_only_describe_the_payload(part, kind, mime)
         types.Part(text="", thought_signature=b"signature"),
         types.Part(inline_data=types.Blob(mime_type="image/png")),
         types.Part(file_data=types.FileData(mime_type="application/pdf")),
+        types.Part(
+            executable_code=types.ExecutableCode(
+                code="", language=types.Language.PYTHON
+            )
+        ),
+        types.Part(code_execution_result=types.CodeExecutionResult()),
+        types.Part(code_execution_result=types.CodeExecutionResult(output=None)),
+        types.Part(code_execution_result=types.CodeExecutionResult(output="")),
+        types.Part(
+            code_execution_result=types.CodeExecutionResult(
+                outcome=types.Outcome.OUTCOME_UNSPECIFIED
+            )
+        ),
+        types.Part(function_response=types.FunctionResponse(response=None)),
+        types.Part(
+            function_response=types.FunctionResponse(
+                name="image",
+                parts=[
+                    types.FunctionResponsePart(
+                        inline_data=types.FunctionResponseBlob(mime_type="image/png")
+                    )
+                ],
+            )
+        ),
+        types.Part(tool_call=types.ToolCall(id="", args=None)),
+        types.Part(tool_response=types.ToolResponse(response=None)),
     ],
 )
 def test_metadata_without_a_payload_is_not_a_choice(part):
-    assert "gen_ai.choice" not in _model_events([part])
+    events = _model_events([part])
+    assert "gen_ai.choice" not in events
+    assert "parts.0.type" not in events["gen_ai.assistant.message"]
+
+
+@pytest.mark.skipif(
+    "audio_transcription" not in types.Part.model_fields,
+    reason="This google-genai version has no audio transcription parts",
+)
+@pytest.mark.parametrize(
+    "transcription,has_payload",
+    [
+        ({"text": ""}, False),
+        ({"text": None, "finished": True}, False),
+        ({"text": "hello"}, True),
+        ({"words": [{"word": ""}]}, False),
+        ({"words": [{"word": "hello"}]}, True),
+    ],
+)
+def test_transcription_choice_requires_content(transcription, has_payload):
+    if "words" in transcription and "words" not in types.Transcription.model_fields:
+        pytest.skip("This google-genai version has no word-level transcriptions")
+    part = types.Part(audio_transcription=types.Transcription(**transcription))
+    events = _model_events([part])
+    if has_payload:
+        assert events["gen_ai.choice"] == {
+            "message.role": "model",
+            "message.parts.0.type": "audio_transcription",
+        }
+    else:
+        assert "gen_ai.choice" not in events
 
 
 @pytest.mark.parametrize("count", [31, 32, 33])

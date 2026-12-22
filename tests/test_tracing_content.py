@@ -14,6 +14,7 @@
 
 import json
 from dataclasses import dataclass
+from weakref import ref
 
 import pytest
 from google.adk.agents.run_config import RunConfig, StreamingMode
@@ -370,6 +371,49 @@ def test_replay_requires_unique_unmodified_thoughts(legacy_litellm, monkeypatch,
         assert len(traced.contents[1].parts) == 3
     else:
         assert traced is request
+
+
+@pytest.mark.parametrize(
+    "values,duplicate",
+    [
+        (("Paris", "Rome"), None),
+        (("Paris", "Rome"), "request"),
+        (("Paris", "Rome"), "session"),
+        ((True, 1), None),
+    ],
+)
+def test_replay_distinguishes_arguments_with_reused_tool_id(
+    legacy_litellm, values, duplicate
+):
+    context = legacy_litellm
+    context.session = _FakeSession()
+    events = context.session.events = []
+    replies = {}
+    for i, value in enumerate(values):
+        thoughts = [types.Part(thought=True, text=t) for t in ("look", " up")]
+        # Legacy LiteLLM can assign the same positional ID in different turns.
+        call = types.FunctionCall(
+            id="0", name="lookup", args={"query": value, "days": [1]}
+        )
+        content = types.ModelContent(parts=[*thoughts, types.Part(function_call=call)])
+        events.append(Event(id=str(i), author="agent", content=content))
+        replies[str(i)] = list(map(ref, thoughts))
+
+    request = LlmRequest(
+        contents=[e.content.model_copy(deep=True) for e in reversed(events)]
+    )
+    request.contents[0].parts[-1].function_call.args = {"days": [1], "query": values[1]}
+    if duplicate == "request":
+        request.contents.append(request.contents[1].model_copy(deep=True))
+    elif duplicate == "session":
+        events.append(Event(id="other", author="agent", content=events[0].content))
+
+    traced = telemetry._trace_litellm_history(context, request, replies)
+    assert [part.text for part in traced.contents[0].parts] == ["look up", None]
+    for content in traced.contents[1:]:
+        expected = ["look", " up", None] if duplicate else ["look up", None]
+        assert [part.text for part in content.parts] == expected
+    assert all(len(content.parts) == 3 for content in request.contents)
 
 
 def test_replayed_thoughts_match_only_the_traced_model_reply(

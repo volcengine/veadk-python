@@ -184,6 +184,11 @@ def _is_incomplete_response(response: LlmResponse) -> bool:
 _StreamedThoughts = list[ReferenceType[types.Part]]
 
 
+def _recording_parent(key: str) -> Span | None:
+    span: Span | None = get_value(key)  # type: ignore[assignment]
+    return span if span is not None and span.is_recording() else None
+
+
 def _matches_streamed_thoughts(
     streamed: _StreamedThoughts, parts: list[types.Part]
 ) -> bool:
@@ -247,7 +252,7 @@ def _trace_litellm_response(
     traced = _merge_thought_prefix(content, len(streamed))
     if traced is content:
         return response
-    agent_span = get_value("agent_run_span_instance")
+    agent_span = _recording_parent("agent_run_span_instance")
     if agent_span is not None and event_id:
         replies = getattr(agent_span, _STREAMED_REPLIES_ATTR, None)
         if replies is None:
@@ -257,11 +262,14 @@ def _trace_litellm_response(
     return response.model_copy(update={"content": traced})
 
 
-def _unique_thought_messages(
+_ThoughtGroup = list[tuple[int, types.Content]]
+
+
+def _thought_groups(
     contents: Iterable[types.Content | None],
-) -> dict[tuple, int | None]:
-    """Index possible replays and mark repeated keys as ambiguous."""
-    index: dict[tuple, int | None] = {}
+) -> dict[tuple, _ThoughtGroup]:
+    """Group possible replays without serializing tool arguments or media."""
+    groups: dict[tuple, _ThoughtGroup] = {}
     for i, content in enumerate(contents):
         if (
             not content
@@ -270,14 +278,58 @@ def _unique_thought_messages(
             or not content.parts[0].thought
         ):
             continue
-        # Avoid serializing tool arguments or media. Verify the complete parts
-        # below before using a unique match.
         key = tuple(
             (call.id, call.name) if (call := part.function_call) else part.text
             for part in content.parts
         )
+        groups.setdefault(key, []).append((i, content))
+    return groups
+
+
+def _part_key(value: Any) -> Any:
+    # Tool arguments may contain nested objects with different key orders.
+    if isinstance(value, dict):
+        return frozenset((k, _part_key(v)) for k, v in value.items())
+    if isinstance(value, list):
+        return tuple(_part_key(v) for v in value)
+    # Python considers True and 1 equal, but they are distinct JSON values.
+    return (type(value), value)
+
+
+def _unique_part_indices(group: _ThoughtGroup) -> dict[tuple, int | None]:
+    index: dict[tuple, int | None] = {}
+    for i, content in group:
+        key = tuple(
+            _part_key(part.model_dump(exclude_none=True))
+            for part in content.parts or []
+        )
         index[key] = None if key in index else i
     return index
+
+
+def _matching_thoughts(
+    request: LlmRequest, events: list[Event], replies: dict[str, _StreamedThoughts]
+) -> Iterable[tuple[int, int]]:
+    session = _thought_groups(event.content for event in events)
+    for key, group in _thought_groups(request.contents).items():
+        candidates = session.get(key)
+        if not candidates or not any(events[i].id in replies for i, _ in candidates):
+            continue
+        if len(group) == len(candidates) == 1:
+            yield group[0][0], candidates[0][0]
+            continue
+        # Legacy LiteLLM may reuse a positional tool ID across turns. Resolve
+        # collisions within this group without a pairwise scan of the history.
+        try:
+            requests = _unique_part_indices(group)
+            sources = _unique_part_indices(candidates)
+        except (TypeError, ValueError):
+            # An unsupported payload makes this group ambiguous.
+            continue
+        for parts, index in requests.items():
+            event_index = sources.get(parts)
+            if index is not None and event_index is not None:
+                yield index, event_index
 
 
 def _trace_litellm_history(
@@ -289,14 +341,9 @@ def _trace_litellm_history(
     # ADK copies each Part into the request without its source event ID.
     # Match back to the session and leave ambiguous or replaced replies alone.
     events = context.session.events
-    session_index = _unique_thought_messages(event.content for event in events)
-    request_index = _unique_thought_messages(request.contents)
     contents = list(request.contents)
     changed = False
-    for key, index in request_index.items():
-        event_index = session_index.get(key)
-        if index is None or event_index is None:
-            continue
+    for index, event_index in _matching_thoughts(request, events, replies):
         event = events[event_index]
         streamed = replies.get(event.id)
         parts = event.content.parts if event.content else None
@@ -399,8 +446,8 @@ def set_common_attributes_on_model_span(
     """
     common_attributes = ATTRIBUTES.get("common", {})
     try:
-        invocation_span: Span = get_value("invocation_span_instance")  # type: ignore
-        agent_run_span: Span = get_value("agent_run_span_instance")  # type: ignore
+        invocation_span = _recording_parent("invocation_span_instance")
+        agent_run_span = _recording_parent("agent_run_span_instance")
 
         if invocation_span and invocation_span.name.startswith(
             ("invocation", "invoke_workflow")
@@ -442,9 +489,10 @@ def set_common_attributes_on_model_span(
                 value = attr_extractor(**kwargs)
                 agent_run_span.set_attribute(attr_name, value)
 
-        for attr_name, attr_extractor in common_attributes.items():
-            value = attr_extractor(**kwargs)
-            current_span.set_attribute(attr_name, value)
+        if current_span.is_recording():
+            for attr_name, attr_extractor in common_attributes.items():
+                value = attr_extractor(**kwargs)
+                current_span.set_attribute(attr_name, value)
     except Exception as exc:
         safe_warning(
             logger, "Failed to record common model attributes (%s)", type(exc).__name__
@@ -602,9 +650,12 @@ def _record_llm_span(
 
     from veadk.agent import Agent
 
-    incomplete = _is_incomplete_response(llm_response)
+    # A disabled SDK may reuse INVALID_SPAN across unrelated streams. Never
+    # attach per-call state to it, even when a parent is still recording.
+    recording = span.is_recording()
     if (
-        should_trace_content()
+        recording
+        and should_trace_content()
         and getattr(llm_response, "interrupted", None) is not True
     ):
         try:
@@ -643,11 +694,15 @@ def _record_llm_span(
         ),
     )
 
+    if not recording:
+        return
+
+    incomplete = _is_incomplete_response(llm_response)
     llm_attributes_mapping = get_attributes("llm")
     prompt_recorded = getattr(span, _COMPACT_PROMPT_RECORDED_ATTR, False)
     events_recorded = getattr(span, _LLM_REQUEST_EVENTS_RECORDED_ATTR, False)
     replies = getattr(
-        get_value("agent_run_span_instance"), _STREAMED_REPLIES_ATTR, None
+        _recording_parent("agent_run_span_instance"), _STREAMED_REPLIES_ATTR, None
     )
     traced_request = llm_request
     if (

@@ -84,13 +84,17 @@ VeADK 的 Span 属性命名和值规范遵循 [OpenTelemetry](https://openteleme
 
 使用 Google ADK 2.7–2.9 的 LiteLLM 适配器进行 SSE 流式调用时，最终回复可能将每段思考增量保留为独立的 Part。记录上述三个字段时，VeADK 会核对 `partial=false` 回复与本次流式调用的思考分片，只合并回复开头连续的纯文本思考片段（`thought=true`）。遇到签名、额外元数据、正文、工具调用或媒体时停止合并。回调单独构造的思考段保持原样。
 
-同一次 Agent 运行中，后续请求重放已合并的模型回复时，`gen_ai.prompt.*` 和 `gen_ai.assistant.message` 采用相同的合并方式。只有请求消息与会话事件能一一对应，且待合并的每个 Part 都来自原始流时才合并。任一侧存在重复匹配，或回调替换了其中一段时，保留原始分段。合并只影响追踪记录，用户输入、父级 Span 的 `gen_ai.input`、实际模型请求、应用收到的回复和会话历史均保持原样。
+同一次 Agent 运行中，后续请求重放已合并的模型回复时，`gen_ai.prompt.*` 和 `gen_ai.assistant.message` 采用相同的合并方式。只有请求消息与会话事件能一一对应，且待合并的每个 Part 都来自原始流时才合并。文本、工具名和 ID 都相同时，VeADK 会根据包含工具参数在内的完整 Part 内容区分消息。任一侧仍有重复匹配，或回调替换了其中一段时，保留原始分段。合并只影响追踪记录，用户输入、父级 Span 的 `gen_ai.input`、实际模型请求、应用收到的回复和会话历史均保持原样。
 
-同一条模型回复中的多个工具调用记录在 `call_llm` Span 的同一条 `gen_ai.choice` 事件中，按调用顺序编号为 `message.tool_calls.0`、`message.tool_calls.1` 等。后续请求包含这条历史消息时，`gen_ai.assistant.message` 事件按相同顺序记录 `tool_calls.0`、`tool_calls.1` 等。每条消息独立编号，文本段不占用工具调用的序号。
+同一条模型回复中的多个客户端工具调用（`Part.function_call`）记录在 `call_llm` Span 的同一条 `gen_ai.choice` 事件中，按调用顺序编号为 `message.tool_calls.0`、`message.tool_calls.1` 等。后续请求包含这条历史消息时，`gen_ai.assistant.message` 事件按相同顺序记录 `tool_calls.0`、`tool_calls.1` 等。每条消息独立编号，文本段不占用工具调用的序号。
 
-每个工具调用占用 4 个事件属性。一条仅含 N 个工具调用和角色的模型消息需要 `1 + 4 × N` 个属性，混合文本或媒体时还需计入对应字段。输出与历史事件采用相同的属性写入顺序。若 OpenTelemetry 的单事件属性上限为 128，则最多完整记录 31 个纯工具调用。超限时 SDK 仍可能丢弃字段。分多条消息返回的调用分别计算。
+每个 `Part.function_call` 占用 4 个事件属性。一条仅含 N 个客户端工具调用和角色的模型消息需要 `1 + 4 × N` 个属性，混合文本或媒体时还需计入对应字段。输出与历史事件采用相同的属性写入顺序。若 OpenTelemetry 的单事件属性上限为 128，则这类消息最多完整记录 31 个调用。超限时 SDK 仍可能丢弃字段。分多条消息返回的调用分别计算。
+
+Gemini 服务端工具调用（`Part.tool_call`）仅在候选事件的 `message.parts.{i}.type` 或历史事件的 `parts.{i}.type` 中记录 `server_tool_call`。每个调用占用 1 个属性，不占用 `tool_calls` 序号。
 
 仅含图片、音频、视频、文件或代码执行结果的有效回复也会生成候选事件。`gen_ai.choice` 的 `message.parts.{i}.type` 和 `gen_ai.assistant.message` 的 `parts.{i}.type` 记录载荷类型。媒体或文件有 MIME 类型时另记同级 `mime_type`。这两个事件不写入这些载荷的原始字节、文件 URI、代码或执行结果。
+
+没有执行状态和输出的代码执行结果、没有文本或有效词条的转录均不会单独生成候选事件。执行状态为 `OUTCOME_OK` 时，即使标准输出为空，也会记录候选事件。
 
 仅包含用量、错误信息或空文本的响应不会生成空的候选事件，也不会覆盖父级 Span 已有的输出。
 
