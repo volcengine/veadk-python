@@ -35,6 +35,10 @@ _MEDIA_CHAR_COST = 4_000
 
 
 def _jsonable(value: Any) -> Any:
+    if isinstance(value, type):
+        if callable(getattr(value, "model_json_schema", None)):
+            return value.model_json_schema()
+        return value
     if hasattr(value, "model_dump"):
         return value.model_dump(exclude_none=True)
     if isinstance(value, (list, tuple)):
