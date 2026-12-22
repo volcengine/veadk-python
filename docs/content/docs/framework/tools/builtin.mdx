@@ -34,7 +34,7 @@ agent = Agent(tools=[web_search])
 注册后，Agent 会根据用户输入与指令**自主决定**是否调用工具，框架在调用时自动执行。
 
 <Callout type="warn">
-内置工具依赖火山引擎相关服务。使用前请开通对应服务，并完成 AK/SK、API Key 等鉴权配置（见每个工具的“环境变量”说明），详见[配置](/cn/docs/references/configuration)。
+部分内置工具依赖火山引擎相关服务。使用前请开通对应服务，并完成 AK/SK、API Key 等鉴权配置（见每个工具的“环境变量”说明），详见[配置](/cn/docs/references/configuration)。
 </Callout>
 
 ## 工具一览
@@ -45,6 +45,7 @@ agent = Agent(tools=[web_search])
 | `web_scraper` | 聚合搜索（邀测），代码见[此处](https://github.com/volcengine/mcp-server/tree/main/server) | `from veadk.tools.builtin_tools.web_scraper import web_scraper` |
 | `vesearch` | 调用[联网问答 Agent](https://www.volcengine.com/docs/85508/1512748) 进行搜索 | `from veadk.tools.builtin_tools.vesearch import vesearch` |
 | `link_reader` | 读取并解析网页链接内容 | `from veadk.tools.builtin_tools.link_reader import link_reader` |
+| `context_search` | 通过 Context.dev 搜索网页，默认返回与查询相关的 Highlights | `from veadk.tools.builtin_tools.context_search import context_search` |
 | `web_fetch` | 直接抓取网页 / PDF 并抽取正文（纯 HTTP，工具自身无需凭证） | `from veadk.tools.builtin_tools.web_fetch import web_fetch` |
 | `image_generate` | 根据文本描述[生成图片](https://www.volcengine.com/docs/82379/1541523) | `from veadk.tools.builtin_tools.image_generate import image_generate` |
 | `image_edit` | [编辑图片](https://www.volcengine.com/docs/82379/1541523)（图生图） | `from veadk.tools.builtin_tools.image_edit import image_edit` |
@@ -211,6 +212,19 @@ if __name__ == "__main__":
 环境变量：
 
 - `MODEL_AGENT_API_KEY`：Agent 推理模型的 API Key
+
+## Context.dev 搜索（context_search）
+
+`context_search` 是可选的网页搜索工具。在服务端环境中设置 `CONTEXT_DEV_API_KEY`，然后注册工具：
+
+```python
+from veadk import Agent
+from veadk.tools.builtin_tools.context_search import context_search
+
+agent = Agent(tools=[context_search])
+```
+
+工具最多返回五条结果，包含标题、URL 和与查询相关的 Highlights。没有 Highlights 时，`content_source="description"` 表明内容来自结果描述。查询长度须为 1–500 个字符。Context API 调用需要自己的账户和额度；Agent 的模型配置独立设置。Studio 工具通道通过 **Context.dev** 提供同一可选工具。现有工具和默认值保持不变。
 
 ## 网页抓取（web_fetch）
 

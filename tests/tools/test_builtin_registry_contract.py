@@ -29,6 +29,7 @@ from veadk.tools import get_builtin_tool, list_builtin_tools
 # added freely; removing/renaming one should be a deliberate, reviewed change
 # that updates this list.
 _EXPECTED_NAMES = {
+    "context_search",
     "web_search",
     "web_fetch",
     "parallel_web_search",

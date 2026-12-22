@@ -59,6 +59,7 @@ def list_builtin_tools() -> list[str]:
 
 
 _DISPLAY_NAMES = {
+    "context_search": "Context.dev",
     "coding": "智能编程",
     "get_city_weather": "城市天气查询",
     "get_location_weather": "位置天气查询",
@@ -87,6 +88,7 @@ _LONG_RUNNING_TOOLS = {
 }
 
 _IDEMPOTENT_TOOLS = {
+    "context_search",
     "get_city_weather",
     "get_location_weather",
     "link_reader",
