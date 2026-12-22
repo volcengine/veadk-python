@@ -321,6 +321,8 @@ async def test_concurrent_runs_keep_complete_session_traces(tracing, tmp_path, s
         roots = [s for s in spans if s.attributes.get("gen_ai.span.kind") == "workflow"]
         assert len(roots) == 1
         assert roots[0].attributes["gen_ai.usage.total_tokens"] == 10
+        assert roots[0].attributes["gen_ai.usage.input_tokens"] == 6
+        assert roots[0].attributes["gen_ai.usage.output_tokens"] == 4
         assert all(s.attributes.get("gen_ai.session.id") == session_id for s in spans)
         assert (
             len([s for s in spans if s.attributes.get("gen_ai.span.kind") == "agent"])

@@ -53,18 +53,12 @@ def llm_gen_ai_request_type(params: LLMAttributesParams) -> ExtractorResponse:
 
 
 def llm_gen_ai_response_model(params: LLMAttributesParams) -> ExtractorResponse:
-    """Extract the responding language model name.
-
-    Provides the actual model that generated the response, which should
-    match the requested model for verification and tracking purposes.
-
-    Args:
-        params: LLM execution parameters containing request details
-
-    Returns:
-        ExtractorResponse: Response containing the response model name or placeholder
-    """
-    return ExtractorResponse(content=params.llm_request.model or "<unknown_model_name>")
+    """Prefer the model that served the request over the requested alias."""
+    model = getattr(params.llm_response, "model_version", None)
+    # Do not replace an earlier chunk's model with the requested alias.
+    if not model and "gen_ai.response.model" in (params.span_attributes or {}):
+        return ExtractorResponse(content=None)
+    return ExtractorResponse(content=model or params.llm_request.model or None)
 
 
 def llm_gen_ai_request_max_tokens(params: LLMAttributesParams) -> ExtractorResponse:
@@ -79,7 +73,9 @@ def llm_gen_ai_request_max_tokens(params: LLMAttributesParams) -> ExtractorRespo
     Returns:
         ExtractorResponse: Response containing max output tokens value
     """
-    return ExtractorResponse(content=params.llm_request.config.max_output_tokens)
+    return ExtractorResponse(
+        content=getattr(params.llm_request.config, "max_output_tokens", None)
+    )
 
 
 def llm_gen_ai_request_temperature(params: LLMAttributesParams) -> ExtractorResponse:
@@ -94,7 +90,9 @@ def llm_gen_ai_request_temperature(params: LLMAttributesParams) -> ExtractorResp
     Returns:
         ExtractorResponse: Response containing temperature value
     """
-    return ExtractorResponse(content=params.llm_request.config.temperature)
+    return ExtractorResponse(
+        content=getattr(params.llm_request.config, "temperature", None)
+    )
 
 
 def llm_gen_ai_request_top_p(params: LLMAttributesParams) -> ExtractorResponse:
@@ -109,43 +107,35 @@ def llm_gen_ai_request_top_p(params: LLMAttributesParams) -> ExtractorResponse:
     Returns:
         ExtractorResponse: Response containing top-p value
     """
-    return ExtractorResponse(content=params.llm_request.config.top_p)
+    return ExtractorResponse(content=getattr(params.llm_request.config, "top_p", None))
+
+
+def _response_finish_reason(params: LLMAttributesParams) -> str | None:
+    """Normalize ADK's string enum and ignore its unspecified default."""
+    reason = getattr(params.llm_response, "finish_reason", None)
+    reason = getattr(reason, "value", reason)
+    if not isinstance(reason, str):
+        return None
+    reason = reason.strip().lower()
+    return reason if reason and reason != "finish_reason_unspecified" else None
 
 
 def llm_gen_ai_response_stop_reason(params: LLMAttributesParams) -> ExtractorResponse:
-    """Extract the stop reason for response completion.
-
-    Provides information about why the model stopped generating tokens,
-    which helps identify truncation or completion patterns.
-
-    Args:
-        params: LLM execution parameters (currently not implemented)
-
-    Returns:
-        ExtractorResponse: Response containing placeholder stop reason
-    """
-    return ExtractorResponse(content="<no_stop_reason_provided>")
+    """Keep the legacy stop reason in sync with ADK's finish reason."""
+    return ExtractorResponse(content=_response_finish_reason(params))
 
 
 def llm_gen_ai_response_finish_reason(params: LLMAttributesParams) -> ExtractorResponse:
-    """Extract the finish reason for response completion.
+    """Return the scalar finish reason for existing trace consumers."""
+    return ExtractorResponse(content=_response_finish_reason(params))
 
-    Provides information about how the model completed its response,
-    such as natural completion, token limit, or stop sequence.
 
-    Args:
-        params: LLM execution parameters (currently not implemented)
-
-    Returns:
-        ExtractorResponse: Response containing placeholder finish reason
-
-    Note:
-        - Currently returns placeholder value
-        - TODO: Update implementation for Google ADK v1.12.0
-        - Critical for understanding response quality and completeness
-    """
-    # TODO: update to google-adk v1.12.0
-    return ExtractorResponse(content="<no_finish_reason_provided>")
+def llm_gen_ai_response_finish_reasons(
+    params: LLMAttributesParams,
+) -> ExtractorResponse:
+    """Report the single candidate exposed by ADK as an OTel string array."""
+    reason = _response_finish_reason(params)
+    return ExtractorResponse(content=(reason,) if reason else None)
 
 
 def llm_gen_ai_usage_input_tokens(params: LLMAttributesParams) -> ExtractorResponse:
@@ -253,7 +243,7 @@ def llm_gen_ai_prompt(params: LLMAttributesParams) -> ExtractorResponse:
     messages: list[dict] = []
     idx = 0
 
-    for content in params.llm_request.contents:
+    for content in params.llm_request.contents or []:
         if content.parts:
             for part in content.parts:
                 message = {}
@@ -261,6 +251,8 @@ def llm_gen_ai_prompt(params: LLMAttributesParams) -> ExtractorResponse:
                 if part.text:
                     message[f"gen_ai.prompt.{idx}.role"] = content.role
                     message[f"gen_ai.prompt.{idx}.content"] = part.text
+                    if getattr(part, "thought", False):
+                        message[f"gen_ai.prompt.{idx}.type"] = "reasoning"
                 # function response
                 if part.function_response:
                     message[f"gen_ai.prompt.{idx}.role"] = content.role
@@ -320,15 +312,25 @@ def llm_gen_ai_completion(params: LLMAttributesParams) -> ExtractorResponse:
         ExtractorResponse: Response containing list of structured completion messages
     """
     messages = []
+    stale_keys: list[str] = []
 
     content = params.llm_response.content
     if content and content.parts:
         for idx, part in enumerate(content.parts):
             message = {}
+            type_key = f"gen_ai.completion.{idx}.type"
+            was_reasoning = (params.span_attributes or {}).get(type_key) == "reasoning"
             if part.text:
                 message[f"gen_ai.completion.{idx}.role"] = content.role
                 message[f"gen_ai.completion.{idx}.content"] = part.text
+                if getattr(part, "thought", False):
+                    message[type_key] = "reasoning"
+                elif was_reasoning:
+                    # Chunks reuse part indices. Leave ordinary answers untagged.
+                    message[type_key] = "text"
             elif part.function_call:
+                if was_reasoning:
+                    stale_keys.extend((type_key, f"gen_ai.completion.{idx}.content"))
                 message[f"gen_ai.completion.{idx}.role"] = content.role
                 message[f"gen_ai.completion.{idx}.tool_calls.0.id"] = (
                     part.function_call.id
@@ -349,7 +351,7 @@ def llm_gen_ai_completion(params: LLMAttributesParams) -> ExtractorResponse:
 
             if message:
                 messages.append(message)
-    return ExtractorResponse(content=messages)
+    return ExtractorResponse(content=messages, remove_attributes=tuple(stale_keys))
 
 
 def llm_gen_ai_messages(params: LLMAttributesParams) -> ExtractorResponse:
@@ -367,15 +369,11 @@ def llm_gen_ai_messages(params: LLMAttributesParams) -> ExtractorResponse:
     """
     events = []
 
-    # system message
-    events.append(
-        {
-            "gen_ai.system.message": {
-                "role": "system",
-                "content": str(params.llm_request.config.system_instruction),
-            }
-        }
-    )
+    instruction = getattr(params.llm_request.config, "system_instruction", None)
+    if instruction:
+        events.append(
+            {"gen_ai.system.message": {"role": "system", "content": str(instruction)}}
+        )
 
     # user, tool, and assistant message
     if params.llm_request and params.llm_request.contents:
@@ -464,7 +462,9 @@ def llm_gen_ai_messages(params: LLMAttributesParams) -> ExtractorResponse:
                         if part.text:
                             event["gen_ai.assistant.message"].update(
                                 {
-                                    f"parts.{idx}.type": "text",
+                                    f"parts.{idx}.type": "reasoning"
+                                    if getattr(part, "thought", False)
+                                    else "text",
                                     f"parts.{idx}.text": part.text,
                                 }
                             )
@@ -677,7 +677,7 @@ def llm_gen_ai_choice(params: LLMAttributesParams) -> ExtractorResponse:
     if content and content.parts:
         message = {"message.role": content.role}
 
-        if len(content.parts) == 1:
+        if len(content.parts) == 1 and not getattr(content.parts[0], "thought", False):
             part = content.parts[0]
             if part.text:
                 message["message.content"] = part.text
@@ -702,7 +702,9 @@ def llm_gen_ai_choice(params: LLMAttributesParams) -> ExtractorResponse:
             for idx, part in enumerate(content.parts):
                 # parse content
                 if part.text:
-                    message[f"message.parts.{idx}.type"] = "text"
+                    message[f"message.parts.{idx}.type"] = (
+                        "reasoning" if getattr(part, "thought", False) else "text"
+                    )
                     message[f"message.parts.{idx}.text"] = part.text
 
                 # parse tool_calls
@@ -858,6 +860,7 @@ LLM_ATTRIBUTES = {
     "gen_ai.response.model": llm_gen_ai_response_model,
     "gen_ai.response.stop_reason": llm_gen_ai_response_stop_reason,
     "gen_ai.response.finish_reason": llm_gen_ai_response_finish_reason,
+    "gen_ai.response.finish_reasons": llm_gen_ai_response_finish_reasons,
     # -> 1.3. streaming
     "gen_ai.is_streaming": llm_gen_ai_is_streaming,
     # -> 1.4. span kind

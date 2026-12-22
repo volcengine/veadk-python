@@ -47,9 +47,11 @@ from dataclasses import dataclass
 from typing import Any
 
 from opentelemetry import trace
-from opentelemetry.sdk.trace import Span as SDKSpan
 
-from veadk.tracing.telemetry.timing import response_field
+from veadk.tracing.telemetry.attributes.extractors.types import (
+    clear_span_attributes as _clear_attribute,
+)
+from veadk.tracing.telemetry.timing import current_model_span, response_field
 from veadk.utils.logger import get_logger, safe_info
 
 logger = get_logger(__name__)
@@ -160,32 +162,6 @@ def _is_recording(span: trace.Span | None) -> bool:
     return span is not None and span.is_recording()
 
 
-def _clear_attribute(span: trace.Span | None, key: str) -> None:
-    """Drop a provisional value when a new attempt starts on the same span."""
-
-    if _is_recording(span) and isinstance(span, SDKSpan):
-        with span._lock:
-            if span.is_recording() and span._attributes is not None:
-                span._attributes.pop(key, None)
-
-
-def _owner_span() -> trace.Span | None:
-    """Return the enclosing ADK model span, when there is one.
-
-    ADK opens ``call_llm`` around the flow; its LiteLLM/Gemini model wrappers
-    open ``generate_content <model>`` closer to the SDK call, which is the span
-    visible here. Other caller spans are left untouched.
-    """
-
-    current = trace.get_current_span()
-    name = getattr(current, "name", None)
-    if isinstance(name, str) and (
-        name == "call_llm" or name.startswith("generate_content")
-    ):
-        return current
-    return None
-
-
 class ProtocolResponseCapture:
     """One model request attempt; publishes the first response ID it sees."""
 
@@ -199,7 +175,7 @@ class ProtocolResponseCapture:
         self.model = str(model)
         self.stream = bool(stream)
         self.attempt_span = attempt_span
-        self.owner_span = _owner_span()
+        self.owner_span = current_model_span()
         self.response_id: ProtocolResponseId | None = None
         try:
             _clear_attribute(self.owner_span, RESPONSE_ID_ATTRIBUTE)

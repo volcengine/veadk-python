@@ -80,6 +80,20 @@ def outputs(call, recorded):
     call.observe("text")
 
 
+def test_stream_timing_belongs_to_original_model_span(recorded):
+    tracer = timing.trace.get_tracer(__name__)
+    with tracer.start_as_current_span("call_llm") as owner:
+        with timing.ModelTiming(streaming=True, model="test") as call:
+            with tracer.start_as_current_span("consumer") as consumer:
+                outputs(call, recorded)
+                call.complete(100)
+        assert owner.attributes[TPOT] == pytest.approx(0.01)
+        assert owner.attributes[TTFT] == call.span.attributes[TTFT]
+        assert not consumer.attributes
+    assert points(recorded)[0].count == 1
+    assert points(recorded, TTFT)[0].count == 1
+
+
 def test_tpot_excludes_usage_and_cleanup_tail_and_records_once(recorded):
     with timing.ModelTiming(streaming=True, model="test") as call:
         outputs(call, recorded)
