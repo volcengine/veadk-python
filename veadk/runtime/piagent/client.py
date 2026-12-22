@@ -18,6 +18,7 @@ from __future__ import annotations
 
 import asyncio
 import json
+import math
 import os
 import uuid
 from collections import deque
@@ -28,9 +29,92 @@ from veadk.utils.logger import get_logger
 
 logger = get_logger(__name__)
 
+_RPC_READ_CHUNK_BYTES = 64 * 1024
+_MAX_RPC_LINE_BYTES = 32 * 1024 * 1024
+_MAX_STDERR_LINE_CHARS = 2_000
+_MAX_STDERR_PENDING_BYTES = 64 * 1024
+
 
 class PiAgentRpcError(RuntimeError):
     """Raised when the Pi RPC process or protocol fails."""
+
+
+class _LineReader:
+    """Read newline-delimited bytes without StreamReader's 64 KiB line limit."""
+
+    def __init__(
+        self,
+        stream: asyncio.StreamReader,
+        *,
+        max_line_bytes: int = _MAX_RPC_LINE_BYTES,
+        chunk_bytes: int = _RPC_READ_CHUNK_BYTES,
+    ) -> None:
+        if max_line_bytes <= 0:
+            raise ValueError("max_line_bytes must be positive")
+        if chunk_bytes <= 0:
+            raise ValueError("chunk_bytes must be positive")
+        self._stream = stream
+        self._buffer = bytearray()
+        self._scan_from = 0
+        self._eof = False
+        self._max_line_bytes = max_line_bytes
+        self._chunk_bytes = chunk_bytes
+
+    def _reset(self) -> None:
+        self._buffer.clear()
+        self._scan_from = 0
+
+    def _line_limit_error(self) -> PiAgentRpcError:
+        return PiAgentRpcError(
+            f"Pi RPC line exceeds the {self._max_line_bytes}-byte safety limit"
+        )
+
+    async def readline(self, *, timeout: float | None) -> bytes:
+        """Return one newline-terminated frame, or b"" at EOF."""
+        loop = asyncio.get_running_loop()
+        deadline = (
+            None if timeout is None or math.isinf(timeout) else loop.time() + timeout
+        )
+        while True:
+            newline = self._buffer.find(b"\n", self._scan_from)
+            if newline >= 0:
+                if newline > self._max_line_bytes:
+                    self._reset()
+                    raise self._line_limit_error()
+                line = bytes(self._buffer[: newline + 1])
+                del self._buffer[: newline + 1]
+                self._scan_from = 0
+                return line
+
+            if len(self._buffer) > self._max_line_bytes:
+                self._reset()
+                raise self._line_limit_error()
+
+            if self._eof:
+                if not self._buffer:
+                    return b""
+                line = bytes(self._buffer)
+                self._buffer.clear()
+                self._scan_from = 0
+                return line
+
+            self._scan_from = len(self._buffer)
+            wait_timeout = (
+                None if deadline is None else max(0.0, deadline - loop.time())
+            )
+            if wait_timeout == 0.0:
+                raise TimeoutError
+            try:
+                chunk = await asyncio.wait_for(
+                    self._stream.read(self._chunk_bytes),
+                    timeout=wait_timeout,
+                )
+            except asyncio.TimeoutError as exc:
+                raise TimeoutError from exc
+            if not chunk:
+                self._eof = True
+            else:
+                self._buffer.extend(chunk)
 
 
 class PiAgentRpcClient:
@@ -39,6 +123,7 @@ class PiAgentRpcClient:
     def __init__(self, config: PiAgentConfig):
         self.config = config
         self._proc: asyncio.subprocess.Process | None = None
+        self._stdout_reader: _LineReader | None = None
         self._stderr_task: asyncio.Task[None] | None = None
         self._stderr_tail: deque[str] = deque(maxlen=50)
 
@@ -104,6 +189,8 @@ class PiAgentRpcClient:
             cwd=str(self.config.workdir),
             env=env,
         )
+        if self._proc.stdout is not None:
+            self._stdout_reader = _LineReader(self._proc.stdout)
         self._stderr_task = asyncio.create_task(self._collect_stderr())
 
     async def prompt(self, message: str) -> AsyncIterator[dict[str, Any]]:
@@ -182,6 +269,7 @@ class PiAgentRpcClient:
             except asyncio.CancelledError:
                 pass
             self._stderr_task = None
+        self._stdout_reader = None
 
     async def _write(self, payload: dict[str, Any]) -> None:
         proc = self._require_proc()
@@ -193,9 +281,9 @@ class PiAgentRpcClient:
 
     async def _read(self, *, timeout: float) -> dict[str, Any]:
         proc = self._require_proc()
-        if proc.stdout is None:
+        if proc.stdout is None or self._stdout_reader is None:
             raise PiAgentRpcError("Pi RPC stdout is not available.")
-        line = await asyncio.wait_for(proc.stdout.readline(), timeout=timeout)
+        line = await self._stdout_reader.readline(timeout=timeout)
         if not line:
             stderr = "\n".join(self._stderr_tail)
             raise PiAgentRpcError(
@@ -207,7 +295,8 @@ class PiAgentRpcClient:
         try:
             return json.loads(text)
         except json.JSONDecodeError as e:
-            raise PiAgentRpcError(f"Invalid JSONL from Pi RPC: {text}") from e
+            preview = text if len(text) <= 512 else f"{text[:512]}...[truncated]"
+            raise PiAgentRpcError(f"Invalid JSONL from Pi RPC: {preview}") from e
 
     def _require_proc(self) -> asyncio.subprocess.Process:
         if self._proc is None:
@@ -218,11 +307,28 @@ class PiAgentRpcClient:
         proc = self._proc
         if proc is None or proc.stderr is None:
             return
+        pending = bytearray()
         while True:
-            line = await proc.stderr.readline()
-            if not line:
-                return
-            text = line.decode("utf-8", errors="replace").rstrip()
-            if text:
-                self._stderr_tail.append(text)
-                logger.debug(f"piagent stderr: {text}")
+            chunk = await proc.stderr.read(_RPC_READ_CHUNK_BYTES)
+            if not chunk:
+                break
+            pending.extend(chunk)
+            while (newline := pending.find(b"\n")) >= 0:
+                line = bytes(pending[:newline])
+                del pending[: newline + 1]
+                self._append_stderr(line.decode("utf-8", errors="replace"))
+            if len(pending) > _MAX_STDERR_PENDING_BYTES:
+                del pending[: len(pending) - _MAX_STDERR_PENDING_BYTES]
+        if pending:
+            self._append_stderr(bytes(pending).decode("utf-8", errors="replace"))
+
+    def _append_stderr(self, line: str) -> None:
+        text = line.rstrip()
+        if not text:
+            return
+        if len(text) > _MAX_STDERR_LINE_CHARS:
+            suffix = "...[truncated]"
+            keep = _MAX_STDERR_LINE_CHARS - len(suffix)
+            text = suffix + text[-keep:]
+        self._stderr_tail.append(text)
+        logger.debug(f"piagent stderr: {text}")
