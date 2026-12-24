@@ -50,9 +50,12 @@ def resolve_or_install_piagent_binary() -> str:
 
     configured = os.getenv("PIAGENT_BINARY")
     if configured:
-        return _validate_executable(Path(configured).expanduser(), "PIAGENT_BINARY")
+        return _validate_executable(
+            Path(configured).expanduser().absolute(), "PIAGENT_BINARY"
+        )
 
-    install_dir = _install_dir()
+    # Pi runs in its own workdir, not necessarily the directory resolving this path.
+    install_dir = _install_dir().absolute()
     binary = _installed_binary_path(install_dir)
     if _is_executable(binary):
         return str(binary)
