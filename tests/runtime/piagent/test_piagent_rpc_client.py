@@ -17,6 +17,7 @@ from __future__ import annotations
 import asyncio
 import json
 import stat
+import sys
 from pathlib import Path
 
 import pytest
@@ -27,6 +28,7 @@ from veadk.runtime.piagent.client import (
     _LineReader,
 )
 from veadk.runtime.piagent.config import PiAgentConfig, PiAgentModelConfig
+from veadk.runtime.piagent.installer import resolve_or_install_piagent_binary
 
 
 def _model() -> PiAgentModelConfig:
@@ -59,6 +61,35 @@ def _write_fake_pi(path: Path, body: str) -> Path:
     path.write_text("#!/usr/bin/env python3\n" + body, encoding="utf-8")
     path.chmod(path.stat().st_mode | stat.S_IXUSR)
     return path
+
+
+@pytest.mark.asyncio
+@pytest.mark.skipif(sys.platform == "win32", reason="fake Pi uses a POSIX shebang")
+@pytest.mark.parametrize("use_cache", [False, True], ids=["configured", "cached"])
+async def test_relative_binary_with_different_workdir(tmp_path, monkeypatch, use_cache):
+    monkeypatch.chdir(tmp_path)
+    install_dir = Path("local-runtime")
+    binary = install_dir / "pi" / "pi"
+    binary.parent.mkdir(parents=True)
+    _write_fake_pi(
+        binary,
+        "import json, sys\n"
+        "sys.stdin.readline()\n"
+        "print(json.dumps({'type': 'agent_settled'}), flush=True)\n",
+    )
+    if use_cache:
+        monkeypatch.delenv("PIAGENT_BINARY", raising=False)
+        monkeypatch.setenv("PIAGENT_INSTALL_DIR", str(install_dir))
+    else:
+        monkeypatch.setenv("PIAGENT_BINARY", str(binary))
+
+    workdir = tmp_path / "workspace"
+    workdir.mkdir()
+    config = _config(workdir, Path(resolve_or_install_piagent_binary()))
+    async with PiAgentRpcClient(config) as client:
+        assert [event async for event in client.prompt("ping")] == [
+            {"type": "agent_settled"}
+        ]
 
 
 @pytest.mark.asyncio
