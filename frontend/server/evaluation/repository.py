@@ -230,12 +230,12 @@ class TosEvaluationRepository:
             if not row.get("deletedAt")
         ]
 
-    async def list_samples(self) -> list[Sample]:
+    async def list_sets_and_samples(self) -> tuple[list[EvaluationSet], list[Sample]]:
         sets, rows = await asyncio.gather(
             self.list_sets(), asyncio.to_thread(self._scan, "samples")
         )
         active = {item.id for item in sets}
-        return sorted(
+        return sets, sorted(
             [
                 Sample.model_validate({**row, "revision": etag})
                 for row, etag in rows
@@ -244,6 +244,10 @@ class TosEvaluationRepository:
             key=lambda row: (row.created_at, row.id),
             reverse=True,
         )
+
+    async def list_samples(self) -> list[Sample]:
+        _, samples = await self.list_sets_and_samples()
+        return samples
 
     async def get_sample(self, identifier: str) -> Sample:
         result = await asyncio.to_thread(self._read, "samples", identifier)

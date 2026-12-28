@@ -16,8 +16,8 @@
 
 from __future__ import annotations
 
-import asyncio
 import time
+from collections import Counter
 from collections.abc import Callable
 from typing import Any, Literal
 from urllib.parse import quote
@@ -138,14 +138,13 @@ def mount_routes(
         request: Request, runtimeId: str = Query(min_length=1), region: str = ""
     ):
         repo = repository(request, runtimeId, region)
-        sets, samples = await asyncio.gather(repo.list_sets(), repo.list_samples())
+        sets, samples = await repo.list_sets_and_samples()
+        counts = Counter(row.evaluation_set_id for row in samples)
         return {
             "items": [
                 {
                     **public_record(item),
-                    "itemCount": sum(
-                        row.evaluation_set_id == item.id for row in samples
-                    ),
+                    "itemCount": counts[item.id],
                 }
                 for item in sets
             ]
@@ -401,10 +400,11 @@ def mount_routes(
         page_size: int = Query(default=100, ge=1, le=200),
     ):
         repo = repository(request, runtimeId, region)
-        sets, rows = await asyncio.gather(repo.list_sets(), repo.list_samples())
+        sets, rows = await repo.list_sets_and_samples()
         names = {item.id: item.name for item in sets}
         default_ids = {item.id for item in sets if item.default_kind}
         rows = [row for row in rows if row.evaluation_set_id in default_ids]
+        counts = Counter(row.evaluation_set_id for row in rows)
         return {
             "runtimeId": runtimeId,
             "agentName": appName,
@@ -416,7 +416,7 @@ def mount_routes(
                     "evaluationSetId": item.id,
                     "evaluationSetName": item.name,
                     "workspaceId": "",
-                    "itemCount": sum(row.evaluation_set_id == item.id for row in rows),
+                    "itemCount": counts[item.id],
                 }
                 for item in sets
                 if item.default_kind
