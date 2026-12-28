@@ -335,3 +335,53 @@ async def test_session_response_overrides_stale_feedback_without_frontend_change
     result = await enrich_session(service, "runtime", ("user", "session"), original)
     assert result["state"]["veadk_feedback:message"]["rating"] is None
     assert original["state"]["veadk_feedback:message"]["rating"] == "bad"
+
+
+@pytest.mark.parametrize("endpoint", ["sets", "feedback-cases"])
+def test_collection_lists_read_each_object_once(storage, endpoint):
+    import asyncio
+    from collections import Counter
+
+    from fastapi import FastAPI
+    from fastapi.testclient import TestClient
+    from frontend.server.evaluation.routes import mount_routes
+
+    backend, repo = storage
+
+    async def populate():
+        await repo.ensure_defaults()
+        custom = await repo.create_set("Custom", "", "owner")
+        await repo.save_sample(sample("rated"))
+        await repo.save_sample(sample("custom-case", collection=custom.id))
+        removed = await repo.save_sample(sample("removed"))
+        await repo.delete_sample(removed.id, removed.revision)
+        return custom.id
+
+    custom_id = asyncio.run(populate())
+    app = FastAPI()
+    mount_routes(
+        app,
+        storage=MagicMock(spec=EvaluationStorage, for_runtime=lambda _: repo),
+        authorize=lambda *_: None,
+        principal=lambda _: None,
+        runtime_request=MagicMock(),
+        normalize_region=lambda value: value,
+    )
+    backend.get_object = MagicMock(wraps=backend.get_object)
+    response = TestClient(app).get(f"/web/evaluation/{endpoint}?runtimeId=runtime")
+    assert response.status_code == 200
+    payload = response.json()
+    if endpoint == "sets":
+        assert {row["id"]: row["itemCount"] for row in payload["items"]} == {
+            "good": 1,
+            "bad": 0,
+            custom_id: 1,
+        }
+    else:
+        assert {row["kind"]: row["itemCount"] for row in payload["sets"]} == {
+            "good": 1,
+            "bad": 0,
+        }
+        assert [row["id"] for row in payload["items"]] == ["rated"]
+    reads = Counter(call.kwargs["key"] for call in backend.get_object.call_args_list)
+    assert reads == dict.fromkeys(backend.objects, 1)
