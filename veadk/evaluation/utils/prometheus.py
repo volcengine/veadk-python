@@ -56,46 +56,6 @@ class PrometheusPushgatewayConfig:
     )
 
 
-registry = CollectorRegistry()
-
-test_cases_total_metric = Gauge(
-    "test_cases_total",
-    "Total number of test cases in this evaluation",
-    registry=registry,
-)
-
-test_cases_success_metric = Gauge(
-    "test_cases_success", "Success number of test cases", registry=registry
-)
-
-test_cases_pass_metric = Gauge(
-    "test_cases_pass", "Passed number of test cases", registry=registry
-)
-
-test_cases_failure_metric = Gauge(
-    "test_cases_failure", "Failuer number of test cases", registry=registry
-)
-
-case_threshold_metric = Gauge("threshold", "Threshold of test cases", registry=registry)
-diff_threshold_metric = Gauge(
-    "diff_threshold", "Diff threshold of test cases", registry=registry
-)
-
-test_cases_data_metric = Gauge(
-    "test_cases_data",
-    "Specific data of test cases",
-    registry=registry,
-    labelnames=["data"],
-)
-
-eval_data_metric = Gauge(
-    "eval_data",
-    "Specific data of evaluation",
-    registry=registry,
-    labelnames=["data"],
-)
-
-
 def post_pushgateway(
     pushgateway_url: str,
     username: str,
@@ -175,6 +135,48 @@ def push_to_prometheus(
     Raises:
         ValueError: If required data is invalid.
     """
+    # A registry holds every label set until it is discarded. Each push must
+    # collect only this run's samples, even when two evaluations overlap.
+    registry = CollectorRegistry()
+
+    test_cases_total_metric = Gauge(
+        "test_cases_total",
+        "Total number of test cases in this evaluation",
+        registry=registry,
+    )
+
+    # Preserve the separate success gauge exposed by the existing exporter.
+    Gauge("test_cases_success", "Success number of test cases", registry=registry)
+
+    test_cases_pass_metric = Gauge(
+        "test_cases_pass", "Passed number of test cases", registry=registry
+    )
+
+    test_cases_failure_metric = Gauge(
+        "test_cases_failure", "Failuer number of test cases", registry=registry
+    )
+
+    case_threshold_metric = Gauge(
+        "threshold", "Threshold of test cases", registry=registry
+    )
+    diff_threshold_metric = Gauge(
+        "diff_threshold", "Diff threshold of test cases", registry=registry
+    )
+
+    test_cases_data_metric = Gauge(
+        "test_cases_data",
+        "Specific data of test cases",
+        registry=registry,
+        labelnames=["data"],
+    )
+
+    eval_data_metric = Gauge(
+        "eval_data",
+        "Specific data of evaluation",
+        registry=registry,
+        labelnames=["data"],
+    )
+
     test_cases_total_metric.set(test_cases_total)
     test_cases_failure_metric.set(test_cases_failure)
     test_cases_pass_metric.set(test_cases_pass)
