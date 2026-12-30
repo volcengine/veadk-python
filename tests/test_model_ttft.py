@@ -18,6 +18,7 @@ from __future__ import annotations
 
 import asyncio
 from collections.abc import Iterator
+from types import SimpleNamespace
 from unittest.mock import Mock
 
 import pytest
@@ -194,7 +195,16 @@ def test_retries_never_reuse_or_duplicate_ttft(
     clock = iter(
         [1_000_000_000, 1_100_000_000, 2_000_000_000, 3_000_000_000, 3_500_000_000]
     )
-    monkeypatch.setattr(timing.time, "time_ns", lambda: next(clock))
+    # Patch this module's clock only; SDK metric aggregation also reads time_ns.
+    monkeypatch.setattr(
+        timing,
+        "time",
+        SimpleNamespace(
+            time_ns=lambda: next(clock),
+            monotonic=timing.time.monotonic,
+            monotonic_ns=timing.time.monotonic_ns,
+        ),
+    )
     with tracer.start_as_current_span("call_llm"):
         for model, observed in [
             ("primary", True),

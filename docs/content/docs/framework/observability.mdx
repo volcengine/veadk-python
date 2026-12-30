@@ -18,6 +18,20 @@ VeADK 的可观测能力遵循 [OpenTelemetry](https://opentelemetry.io/docs/spe
 
 提供方未返回可取得的响应 ID 时，该属性会省略，不会用 HTTP request ID、SDK 自动生成的 ID、tool call ID 或历史响应 ID 替代。失败尝试的 ID 保留在其对应的 `model_request` span 中，重试或 fallback 后的 `call_llm` 记录实际交付响应的 ID。
 
+## 按会话查询运行时指标
+
+在应用启动、创建 Agent 前开启会话指标：
+
+```bash
+export OBSERVABILITY_OPENTELEMETRY_METRICS_SESSION_ENABLED=true
+```
+
+开关默认关闭。开启后，`veadk_portal` 通用运行时指标和 VeADK Agent 经 `run_async` 实际记录的 Google ADK 原生指标，可在每次测量聚合前携带业务 `session_id`。独立 Google ADK 调用、实验性的 `run_live`、Codex 指标和离线评测指标不在这个范围内。
+
+指标名和既有标签保留，包括通用指标的 `veadk_source`、`veadk_version` 和 `user_agent`。Trace 中已有的会话 ID 不会自动进入 Metrics；没有会话上下文时不生成会话标签，已聚合的历史数据也不能事后按会话拆分。开关开启时，成功完成且有有效输出计时的流式模型调用还会记录 `gen_ai.chat_completions.streaming_time_to_generate`，单位为秒。
+
+实际导出仍需要配置 OpenTelemetry `MeterProvider` 和指标出口。查询端可按 `session_id` 筛选或聚合；自定义 View、Collector 和后端也需保留该标签。会话数量会增加时间序列基数，启用前应确认后端配额、保留期和成本。
+
 ## 知识库检索
 
 启用链路追踪后，每次调用 `KnowledgeBase.search` 都会记录一次完整检索。使用 Viking 知识库时，还能看到客户端请求。两层耗时均以秒为单位。完整检索已包含客户端耗时，不能相加。
