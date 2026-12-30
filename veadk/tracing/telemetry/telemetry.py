@@ -12,16 +12,22 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
+from collections.abc import Iterable
 from typing import Any
+from weakref import ReferenceType, ref
 
 from google.adk.agents.invocation_context import InvocationContext
+from google.adk.agents.run_config import StreamingMode
 from google.adk.events import Event
+from google.adk.models.lite_llm import LiteLlm
 from google.adk.models.llm_request import LlmRequest
 from google.adk.models.llm_response import LlmResponse
 from google.adk.tools import BaseTool
+from google.genai import types
 from opentelemetry import trace
 from opentelemetry.context import get_value
 from opentelemetry.sdk.trace import Span, _Span
+from packaging.version import Version
 
 from veadk.tracing.telemetry.attributes.attributes import ATTRIBUTES, get_attributes
 from veadk.tracing.telemetry.attributes.extractors.types import (
@@ -31,12 +37,16 @@ from veadk.tracing.telemetry.attributes.extractors.types import (
 )
 from veadk.tracing.telemetry.content_tracing import should_trace_content
 from veadk.tracing.telemetry import portal_metrics
+from veadk.utils import adk_compat
 from veadk.utils.logger import get_logger, safe_warning
 from veadk.utils.misc import safe_json_serialize
 
 logger = get_logger(__name__)
 
 _LLM_REQUEST_EVENTS_RECORDED_ATTR = "_veadk_llm_request_events_recorded"
+_COMPACT_PROMPT_RECORDED_ATTR = "_veadk_compact_prompt_recorded"
+_STREAMED_THOUGHTS_ATTR = "_veadk_streamed_thoughts"
+_STREAMED_REPLIES_ATTR = "_veadk_streamed_replies"
 
 
 def _upload_call_llm_metrics(
@@ -162,6 +172,192 @@ def _set_agent_input_attribute(
                 )
 
 
+def _is_incomplete_response(response: LlmResponse) -> bool:
+    # ADK may forward the last partial when a stream closes without a final
+    # response. Keep it out of both choice events and their attribute fallbacks.
+    return (
+        getattr(response, "partial", None) is True
+        or getattr(response, "interrupted", None) is True
+    )
+
+
+_StreamedThoughts = list[ReferenceType[types.Part]]
+
+
+def _recording_parent(key: str) -> Span | None:
+    span: Span | None = get_value(key)  # type: ignore[assignment]
+    return span if span is not None and span.is_recording() else None
+
+
+def _matches_streamed_thoughts(
+    streamed: _StreamedThoughts, parts: list[types.Part]
+) -> bool:
+    # Callbacks can replace even a single interior part with an equal copy.
+    return 2 <= len(streamed) <= len(parts) and all(
+        observed() is parts[i] for i, observed in enumerate(streamed)
+    )
+
+
+def _merge_thought_prefix(content: types.Content, count: int) -> types.Content:
+    """Join only the uninterrupted plain-text reasoning prefix of a trace copy."""
+    parts = content.parts or []
+    texts = []
+    for part in parts:
+        if len(texts) == count or not part.thought or not part.text:
+            break
+        # Signatures, metadata and other payloads delimit distinct blocks.
+        if part.model_dump(exclude_none=True).keys() - {"thought", "text"}:
+            break
+        texts.append(part.text)
+    if len(texts) < 2:
+        return content
+
+    merged = parts[0].model_copy(update={"text": "".join(texts)})
+    return content.model_copy(update={"parts": [merged, *parts[len(texts) :]]})
+
+
+def _trace_litellm_response(
+    context: InvocationContext, response: LlmResponse, span: Span, event_id: str
+) -> LlmResponse:
+    """Recognize ADK's streamed parts without retaining the stream payload."""
+    content = response.content
+    if (
+        not content
+        or not content.parts
+        or not content.parts[0].thought
+        or getattr(context.run_config, "streaming_mode", None) != StreamingMode.SSE
+    ):
+        return response
+
+    # ADK 2.7–2.9 reuses the same Part objects in the final LiteLLM reply.
+    # A callback can supply a different reply even after a partial was seen.
+    streamed = getattr(span, _STREAMED_THOUGHTS_ATTR, None)
+    if response.partial is True:
+        if streamed is None:
+            if not Version("2.7.0") <= adk_compat.get_adk_version() < Version("2.10.0"):
+                return response
+            streamed = []
+            setattr(span, _STREAMED_THOUGHTS_ATTR, streamed)
+        streamed.extend(map(ref, content.parts))
+        return response
+    if (
+        response.partial is not False
+        or streamed is None
+        or not _matches_streamed_thoughts(streamed, content.parts)
+        or not content.parts[1].thought
+        or not isinstance(getattr(context.agent, "canonical_model", None), LiteLlm)
+    ):
+        return response
+
+    traced = _merge_thought_prefix(content, len(streamed))
+    if traced is content:
+        return response
+    agent_span = _recording_parent("agent_run_span_instance")
+    if agent_span is not None and event_id:
+        replies = getattr(agent_span, _STREAMED_REPLIES_ATTR, None)
+        if replies is None:
+            replies = {}
+            setattr(agent_span, _STREAMED_REPLIES_ATTR, replies)
+        replies[event_id] = streamed
+    return response.model_copy(update={"content": traced})
+
+
+_ThoughtGroup = list[tuple[int, types.Content]]
+
+
+def _thought_groups(
+    contents: Iterable[types.Content | None],
+) -> dict[tuple, _ThoughtGroup]:
+    """Group possible replays without serializing tool arguments or media."""
+    groups: dict[tuple, _ThoughtGroup] = {}
+    for i, content in enumerate(contents):
+        if (
+            not content
+            or content.role != "model"
+            or not content.parts
+            or not content.parts[0].thought
+        ):
+            continue
+        key = tuple(
+            (call.id, call.name) if (call := part.function_call) else part.text
+            for part in content.parts
+        )
+        groups.setdefault(key, []).append((i, content))
+    return groups
+
+
+def _part_key(value: Any) -> Any:
+    # Tool arguments may contain nested objects with different key orders.
+    if isinstance(value, dict):
+        return frozenset((k, _part_key(v)) for k, v in value.items())
+    if isinstance(value, list):
+        return tuple(_part_key(v) for v in value)
+    # Python considers True and 1 equal, but they are distinct JSON values.
+    return (type(value), value)
+
+
+def _unique_part_indices(group: _ThoughtGroup) -> dict[tuple, int | None]:
+    index: dict[tuple, int | None] = {}
+    for i, content in group:
+        key = tuple(
+            _part_key(part.model_dump(exclude_none=True))
+            for part in content.parts or []
+        )
+        index[key] = None if key in index else i
+    return index
+
+
+def _matching_thoughts(
+    request: LlmRequest, events: list[Event], replies: dict[str, _StreamedThoughts]
+) -> Iterable[tuple[int, int]]:
+    session = _thought_groups(event.content for event in events)
+    for key, group in _thought_groups(request.contents).items():
+        candidates = session.get(key)
+        if not candidates or not any(events[i].id in replies for i, _ in candidates):
+            continue
+        if len(group) == len(candidates) == 1:
+            yield group[0][0], candidates[0][0]
+            continue
+        # Legacy LiteLLM may reuse a positional tool ID across turns. Resolve
+        # collisions within this group without a pairwise scan of the history.
+        try:
+            requests = _unique_part_indices(group)
+            sources = _unique_part_indices(candidates)
+        except (TypeError, ValueError):
+            # An unsupported payload makes this group ambiguous.
+            continue
+        for parts, index in requests.items():
+            event_index = sources.get(parts)
+            if index is not None and event_index is not None:
+                yield index, event_index
+
+
+def _trace_litellm_history(
+    context: InvocationContext,
+    request: LlmRequest,
+    replies: dict[str, _StreamedThoughts],
+) -> LlmRequest:
+    """Apply the same trace representation to replays in this agent run."""
+    # ADK copies each Part into the request without its source event ID.
+    # Match back to the session and leave ambiguous or replaced replies alone.
+    events = context.session.events
+    contents = list(request.contents)
+    changed = False
+    for index, event_index in _matching_thoughts(request, events, replies):
+        event = events[event_index]
+        streamed = replies.get(event.id)
+        parts = event.content.parts if event.content else None
+        if (
+            streamed
+            and parts
+            and _matches_streamed_thoughts(streamed, parts)
+            and parts == contents[index].parts
+        ):
+            contents[index] = _merge_thought_prefix(contents[index], len(streamed))
+            changed = True
+    return request.model_copy(update={"contents": contents}) if changed else request
+
+
 def _set_agent_output_attribute(span: Span, llm_response: LlmResponse) -> None:
     """Set agent output attributes and events on the given span.
 
@@ -176,7 +372,7 @@ def _set_agent_output_attribute(span: Span, llm_response: LlmResponse) -> None:
         - Follows gen_ai attribute conventions
         - Handles multipart responses with proper indexing
     """
-    if not should_trace_content():
+    if not should_trace_content() or _is_incomplete_response(llm_response):
         return
 
     content = llm_response.content
@@ -193,11 +389,19 @@ def _set_agent_output_attribute(span: Span, llm_response: LlmResponse) -> None:
                 }
             )
 
-        output = (
-            {"messages": [{"role": content.role, "parts": output_parts}]}
-            if output_parts
-            else content.model_dump(exclude_none=True)
-        )
+        if output_parts:
+            output = {"messages": [{"role": content.role, "parts": output_parts}]}
+        else:
+            output = content.model_dump(exclude_none=True)
+            # A text placeholder may carry metadata without any actual output.
+            # Preserve other payloads, including function calls and media.
+            if all(
+                not part.get("text")
+                and part.keys()
+                <= {"text", "thought", "thought_signature", "part_metadata"}
+                for part in output.get("parts", [])
+            ):
+                return
 
         # set gen_ai.output attribute required by APMPlus
         span.set_attribute(
@@ -242,8 +446,8 @@ def set_common_attributes_on_model_span(
     """
     common_attributes = ATTRIBUTES.get("common", {})
     try:
-        invocation_span: Span = get_value("invocation_span_instance")  # type: ignore
-        agent_run_span: Span = get_value("agent_run_span_instance")  # type: ignore
+        invocation_span = _recording_parent("invocation_span_instance")
+        agent_run_span = _recording_parent("agent_run_span_instance")
 
         if invocation_span and invocation_span.name.startswith(
             ("invocation", "invoke_workflow")
@@ -285,9 +489,10 @@ def set_common_attributes_on_model_span(
                 value = attr_extractor(**kwargs)
                 agent_run_span.set_attribute(attr_name, value)
 
-        for attr_name, attr_extractor in common_attributes.items():
-            value = attr_extractor(**kwargs)
-            current_span.set_attribute(attr_name, value)
+        if current_span.is_recording():
+            for attr_name, attr_extractor in common_attributes.items():
+                value = attr_extractor(**kwargs)
+                current_span.set_attribute(attr_name, value)
     except Exception as exc:
         safe_warning(
             logger, "Failed to record common model attributes (%s)", type(exc).__name__
@@ -445,6 +650,23 @@ def _record_llm_span(
 
     from veadk.agent import Agent
 
+    # A disabled SDK may reuse INVALID_SPAN across unrelated streams. Never
+    # attach per-call state to it, even when a parent is still recording.
+    recording = span.is_recording()
+    if (
+        recording
+        and should_trace_content()
+        and getattr(llm_response, "interrupted", None) is not True
+    ):
+        try:
+            llm_response = _trace_litellm_response(
+                invocation_context, llm_response, span, event_id
+            )
+        except Exception as exc:
+            safe_warning(
+                logger, "Failed to merge LiteLLM thoughts (%s)", type(exc).__name__
+            )
+
     set_common_attributes_on_model_span(
         invocation_context=invocation_context,
         llm_response=llm_response,
@@ -472,18 +694,43 @@ def _record_llm_span(
         ),
     )
 
+    if not recording:
+        return
+
+    incomplete = _is_incomplete_response(llm_response)
     llm_attributes_mapping = get_attributes("llm")
+    prompt_recorded = getattr(span, _COMPACT_PROMPT_RECORDED_ATTR, False)
+    events_recorded = getattr(span, _LLM_REQUEST_EVENTS_RECORDED_ATTR, False)
+    replies = getattr(
+        _recording_parent("agent_run_span_instance"), _STREAMED_REPLIES_ATTR, None
+    )
+    traced_request = llm_request
+    if (
+        replies
+        and not (prompt_recorded and events_recorded)
+        and "gen_ai.prompt" in llm_attributes_mapping
+    ):
+        try:
+            traced_request = _trace_litellm_history(
+                invocation_context, llm_request, replies
+            )
+        except Exception as exc:
+            safe_warning(
+                logger, "Failed to trace LiteLLM history (%s)", type(exc).__name__
+            )
     params = LLMAttributesParams(
         invocation_context=invocation_context,
         event_id=event_id,
-        llm_request=llm_request,
+        llm_request=traced_request,
         llm_response=llm_response,
     )
 
     for attr_name, attr_extractor in llm_attributes_mapping.items():
-        if attr_name == "gen_ai.messages" and getattr(
-            span, _LLM_REQUEST_EVENTS_RECORDED_ATTR, False
-        ):
+        if incomplete and attr_name in ("gen_ai.choice", "gen_ai.completion"):
+            continue
+        if attr_name == "gen_ai.messages" and events_recorded:
+            continue
+        if attr_name == "gen_ai.prompt" and prompt_recorded:
             continue
 
         try:
@@ -493,6 +740,9 @@ def _record_llm_span(
                 # already appended events. Never replay it on a later chunk.
                 setattr(span, _LLM_REQUEST_EVENTS_RECORDED_ATTR, True)
             ExtractorResponse.update_span(span, attr_name, response)
+            if attr_name == "gen_ai.prompt" and replies:
+                # Do not expand or re-scan the copied history on every delta.
+                setattr(span, _COMPACT_PROMPT_RECORDED_ATTR, True)
         except Exception as exc:
             safe_warning(
                 logger,

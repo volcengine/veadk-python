@@ -15,6 +15,7 @@
 import json
 
 from google.adk.agents.run_config import StreamingMode
+from google.genai import types
 from veadk.tracing.telemetry.attributes.extractors.types import (
     ExtractorResponse,
     LLMAttributesParams,
@@ -352,6 +353,91 @@ def llm_gen_ai_completion(params: LLMAttributesParams) -> ExtractorResponse:
     return ExtractorResponse(content=messages)
 
 
+def _non_text_part_attributes(prefix: str, part: types.Part) -> dict[str, str]:
+    """Describe payloads without exporting bytes, file URIs, code or results."""
+    if (blob := getattr(part, "inline_data", None)) and blob.data:
+        mime = blob.mime_type
+    elif (file := getattr(part, "file_data", None)) and file.file_uri:
+        mime = file.mime_type
+    else:
+        key = f"{prefix}.type"
+        if (code := getattr(part, "executable_code", None)) and code.code:
+            return {key: "executable_code"}
+        if (result := getattr(part, "code_execution_result", None)) and (
+            result.output
+            or (result.outcome and result.outcome != types.Outcome.OUTCOME_UNSPECIFIED)
+        ):
+            return {key: "code_execution_result"}
+        # A streaming function can explicitly finish without any output.
+        if (response := getattr(part, "function_response", None)) and (
+            response.response
+            or response.will_continue is False
+            or any(
+                (item.inline_data and item.inline_data.data)
+                or (item.file_data and item.file_data.file_uri)
+                for item in response.parts or []
+            )
+        ):
+            return {key: "function_response"}
+        # A bare tool_call block would be decoded as a client invocation.
+        if (call := getattr(part, "tool_call", None)) and (
+            call.id
+            or call.args
+            or (
+                call.tool_type
+                and call.tool_type != types.ToolType.TOOL_TYPE_UNSPECIFIED
+            )
+        ):
+            return {key: "server_tool_call"}
+        if (tool := getattr(part, "tool_response", None)) and tool.response:
+            return {key: "server_tool_response"}
+        if (transcript := getattr(part, "audio_transcription", None)) and (
+            transcript.text
+            or any(word.word for word in getattr(transcript, "words", None) or [])
+        ):
+            return {key: "audio_transcription"}
+        return {}
+
+    media = (mime or "").partition("/")[0].lower()
+    kind = media if media in ("image", "audio", "video") else "file"
+    attributes = {f"{prefix}.type": kind}
+    if mime:
+        attributes[f"{prefix}.mime_type"] = mime
+    return attributes
+
+
+def _model_message_attributes(
+    content: types.Content, *, choice: bool
+) -> dict[str, str | None]:
+    # OTel evicts older attributes first. Keep ordering identical on replay.
+    prefix = "message." if choice else ""
+    message = {f"{prefix}role": content.role}
+    parts = content.parts or []
+    tool_index = 0
+    for idx, part in enumerate(parts):
+        key = f"{prefix}parts.{idx}"
+        if part.text:
+            if choice and len(parts) == 1:
+                message["message.content"] = part.text
+            else:
+                message[f"{key}.type"] = "text"
+                message[f"{key}.text"] = part.text
+        elif not part.function_call:
+            message.update(_non_text_part_attributes(key, part))
+
+        if call := part.function_call:
+            key = f"{prefix}tool_calls.{tool_index}"
+            # Preserve the legacy missing-ID representations on each path.
+            message[f"{key}.id"] = (
+                (call.id or "<unkown_function_call_id>") if choice else str(call.id)
+            )
+            message[f"{key}.type"] = "function"
+            message[f"{key}.function.name"] = call.name or "<unknown_function_name>"
+            message[f"{key}.function.arguments"] = safe_json_serialize(call.args or {})
+            tool_index += 1
+    return message
+
+
 def llm_gen_ai_messages(params: LLMAttributesParams) -> ExtractorResponse:
     """Extract complete conversation messages as structured events.
 
@@ -458,32 +544,8 @@ def llm_gen_ai_messages(params: LLMAttributesParams) -> ExtractorResponse:
                     if len(user_event["gen_ai.user.message"].items()) > 1:
                         events.append(user_event)
                 elif content.role == "model":
-                    event = {}
-                    event["gen_ai.assistant.message"] = {"role": content.role}
-                    for idx, part in enumerate(content.parts):
-                        if part.text:
-                            event["gen_ai.assistant.message"].update(
-                                {
-                                    f"parts.{idx}.type": "text",
-                                    f"parts.{idx}.text": part.text,
-                                }
-                            )
-                        if part.function_call:
-                            event["gen_ai.assistant.message"].update(
-                                {
-                                    "tool_calls.0.id": str(part.function_call.id),
-                                    "tool_calls.0.type": "function",
-                                    "tool_calls.0.function.name": part.function_call.name
-                                    if part.function_call.name
-                                    else "<unknown_function_name>",
-                                    "tool_calls.0.function.arguments": safe_json_serialize(
-                                        part.function_call.args
-                                    )
-                                    if part.function_call.args
-                                    else json.dumps({}),
-                                }
-                            )
-                    events.append(event)
+                    message = _model_message_attributes(content, choice=False)
+                    events.append({"gen_ai.assistant.message": message})
 
     return ExtractorResponse(type="event_list", content=events)
 
@@ -670,61 +732,15 @@ def llm_gen_ai_choice(params: LLMAttributesParams) -> ExtractorResponse:
     Returns:
         ExtractorResponse: Event response containing structured choice data
     """
-    message = {}
-
-    # parse content to build a message
     content = params.llm_response.content
-    if content and content.parts:
-        message = {"message.role": content.role}
+    if not content or not content.parts:
+        return ExtractorResponse(type="event", content=None)
 
-        if len(content.parts) == 1:
-            part = content.parts[0]
-            if part.text:
-                message["message.content"] = part.text
-            elif part.function_call:
-                message["message.tool_calls.0.id"] = (
-                    part.function_call.id
-                    if part.function_call.id
-                    else "<unkown_function_call_id>"
-                )
-                message["message.tool_calls.0.type"] = "function"
-                message["message.tool_calls.0.function.name"] = (
-                    part.function_call.name
-                    if part.function_call.name
-                    else "<unknown_function_name>"
-                )
-                message["message.tool_calls.0.function.arguments"] = (
-                    safe_json_serialize(part.function_call.args)
-                    if part.function_call.args
-                    else json.dumps({})
-                )
-        else:
-            for idx, part in enumerate(content.parts):
-                # parse content
-                if part.text:
-                    message[f"message.parts.{idx}.type"] = "text"
-                    message[f"message.parts.{idx}.text"] = part.text
-
-                # parse tool_calls
-                if part.function_call:
-                    message["message.tool_calls.0.id"] = (
-                        part.function_call.id
-                        if part.function_call.id
-                        else "<unkown_function_call_id>"
-                    )
-                    message["message.tool_calls.0.type"] = "function"
-                    message["message.tool_calls.0.function.name"] = (
-                        part.function_call.name
-                        if part.function_call.name
-                        else "<unknown_function_name>"
-                    )
-                    message["message.tool_calls.0.function.arguments"] = (
-                        safe_json_serialize(part.function_call.args)
-                        if part.function_call.args
-                        else json.dumps({})
-                    )
-
-    return ExtractorResponse(type="event", content=message)
+    message = _model_message_attributes(content, choice=True)
+    # A role by itself does not represent a model choice.
+    return ExtractorResponse(
+        type="event", content=message if len(message) > 1 else None
+    )
 
 
 def llm_input_value(params: LLMAttributesParams) -> ExtractorResponse:
