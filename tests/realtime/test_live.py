@@ -167,3 +167,107 @@ async def test_convert_to_live_server_message(mock_session):
     }
     result = mock_session.convert_to_live_server_message(response)
     assert result.server_content.turn_complete
+
+
+@pytest.mark.parametrize(
+    "response",
+    [
+        {"event": ProtocolEvents.ASR_INFO, "payload_msg": {"asr_task_id": "test_id"}},
+        {
+            "event": ProtocolEvents.ASR_RESPONSE,
+            "payload_msg": {"results": [{"text": "hello"}]},
+        },
+        {"event": ProtocolEvents.TTS_RESPONSE, "payload_msg": b"audio-data"},
+        {"event": ProtocolEvents.CHAT_RESPONSE, "payload_msg": {"content": "hi"}},
+        {"event": ProtocolEvents.CHAT_ENDED, "payload_msg": {}},
+        {"event": ProtocolEvents.TTS_ENDED, "payload_msg": {}},
+    ],
+)
+def test_convert_non_usage_events_omit_empty_usage_metadata(mock_session, response):
+    result = mock_session.convert_to_live_server_message(response)
+    assert result.server_content is not None
+    assert result.usage_metadata is None
+
+
+def test_convert_usage_event_omits_empty_server_content(mock_session):
+    response = {
+        "event": ProtocolEvents.USAGE_RESPONSE,
+        "payload_msg": {"usage": {"cached_1": 10, "cached_2": 20, "other": 5}},
+    }
+    result = mock_session.convert_to_live_server_message(response)
+    assert result.server_content is None
+    assert result.usage_metadata is not None
+    assert result.usage_metadata.tool_use_prompt_token_count == 35
+    assert result.usage_metadata.cached_content_token_count == 30
+
+
+@pytest.mark.parametrize(
+    "response",
+    [
+        {"event": ProtocolEvents.ASR_ENDED, "payload_msg": {}},
+        {"event": ProtocolEvents.TTS_SENTENCE_START, "payload_msg": {}},
+        {"event": ProtocolEvents.TTS_SENTENCE_END, "payload_msg": {}},
+        {},
+    ],
+)
+def test_convert_control_and_empty_events_omit_empty_fields(mock_session, response):
+    result = mock_session.convert_to_live_server_message(response)
+    assert result.server_content is None
+    assert result.usage_metadata is None
+
+
+@pytest.mark.asyncio
+async def test_connection_receive_does_not_emit_spurious_empty_usage_responses(
+    mock_session,
+):
+    from veadk.realtime.doubao_realtime_voice_llm_connection import (
+        DoubaoRealtimeVoiceLlmConnection,
+    )
+
+    events = [
+        {"event": ProtocolEvents.ASR_INFO, "payload_msg": {"asr_task_id": "t1"}},
+        {
+            "event": ProtocolEvents.ASR_RESPONSE,
+            "payload_msg": {"results": [{"text": "hello"}]},
+        },
+        {"event": ProtocolEvents.TTS_SENTENCE_START, "payload_msg": {}},
+        {"event": ProtocolEvents.TTS_RESPONSE, "payload_msg": b"pcm-chunk"},
+        {"event": ProtocolEvents.CHAT_RESPONSE, "payload_msg": {"content": "hi"}},
+        {
+            "event": ProtocolEvents.USAGE_RESPONSE,
+            "payload_msg": {"usage": {"cached_input": 4, "output": 6}},
+        },
+        {"event": ProtocolEvents.TTS_ENDED, "payload_msg": {}},
+    ]
+    messages = [mock_session.convert_to_live_server_message(e) for e in events]
+
+    class _ReplaySession:
+        session_id = "test-session-id"
+
+        async def receive(self):
+            for msg in messages:
+                yield msg
+
+    connection = DoubaoRealtimeVoiceLlmConnection(gemini_session=_ReplaySession())
+    responses = [resp async for resp in connection.receive()]
+
+    usage_responses = [r for r in responses if r.usage_metadata is not None]
+    assert len(usage_responses) == 1
+    assert usage_responses[0].usage_metadata.cached_content_token_count == 4
+    assert any(r.interrupted for r in responses)
+    assert any(
+        r.input_transcription and r.input_transcription.text == "hello"
+        for r in responses
+    )
+    assert any(
+        r.content
+        and r.content.parts
+        and r.content.parts[0].inline_data
+        and r.content.parts[0].inline_data.data == b"pcm-chunk"
+        for r in responses
+    )
+    assert any(
+        r.output_transcription and r.output_transcription.text == "hi"
+        for r in responses
+    )
+    assert any(r.turn_complete for r in responses)
