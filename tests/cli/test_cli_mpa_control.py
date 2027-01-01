@@ -18,12 +18,12 @@ from __future__ import annotations
 
 import json
 import threading
-import time
 from collections.abc import Iterator
 from contextlib import contextmanager
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from typing import Any
 
+import httpx
 import pytest
 
 from click.testing import CliRunner
@@ -37,7 +37,6 @@ def _bff_server(
     status: int = 200,
     payload: dict[str, Any] | None = None,
     headers: dict[str, str] | None = None,
-    first_response_delay: float = 0.0,
 ) -> Iterator[tuple[str, list[dict[str, Any]]]]:
     requests: list[dict[str, Any]] = []
     response_payload = payload or {}
@@ -57,8 +56,6 @@ def _bff_server(
                     "body": json.loads(raw_body) if raw_body else None,
                 }
             )
-            if first_response_delay and len(requests) == 1:
-                time.sleep(first_response_delay)
             body = json.dumps(response_payload).encode()
             self.send_response(status)
             self.send_header("Content-Type", "application/json")
@@ -704,7 +701,9 @@ def test_view_uses_controlled_environment_and_reports_old_runtime_read_only() ->
     assert "environment-bearer" not in result.output
 
 
-def test_timeout_retry_reuses_the_caller_persisted_idempotency_key(tmp_path) -> None:
+def test_timeout_retry_reuses_the_caller_persisted_idempotency_key(
+    tmp_path, monkeypatch: pytest.MonkeyPatch
+) -> None:
     request_file = tmp_path / "create.json"
     request_file.write_text(
         json.dumps(
@@ -727,35 +726,31 @@ def test_timeout_retry_reuses_the_caller_persisted_idempotency_key(tmp_path) -> 
         "status": "pending",
     }
     key = "create-mi-123-profile-7"
-    with _bff_server(status=202, payload=operation, first_response_delay=0.2) as (
-        studio_url,
-        requests,
-    ):
+    with _bff_server(status=202, payload=operation) as (studio_url, requests):
         command = [
             "control",
             "--studio-url",
             studio_url,
+            "--timeout",
+            "10",
             "create",
             "--request",
             str(request_file),
             "--idempotency-key",
             key,
         ]
-        timed_out = CliRunner().invoke(
-            cli_mpa.mpa,
-            [
-                "control",
-                "--studio-url",
-                studio_url,
-                "--timeout",
-                "0.05",
-                *command[3:],
-            ],
-        )
-        deadline = time.monotonic() + 1
-        while not requests and time.monotonic() < deadline:
-            time.sleep(0.01)
-        assert requests, "the BFF must observe the write before timeout replay"
+
+        async def timeout_reading_accepted_response(response: httpx.Response) -> bytes:
+            assert response.status_code == 202
+            assert response.request.extensions["timeout"]["read"] == 10
+            raise httpx.ReadTimeout(
+                "Timed out reading the response", request=response.request
+            )
+
+        with monkeypatch.context() as patch:
+            patch.setattr(httpx.Response, "aread", timeout_reading_accepted_response)
+            timed_out = CliRunner().invoke(cli_mpa.mpa, command)
+        assert [request["idempotency_key"] for request in requests] == [key]
         replayed = CliRunner().invoke(cli_mpa.mpa, command)
 
     assert timed_out.exit_code == 5
