@@ -124,8 +124,10 @@ def test_top_level_commands_still_resolve() -> None:
     runner = CliRunner()
     result = runner.invoke(veadk, ["--help"])
     assert result.exit_code == 0
-    for name in ("deploy", "init", "create", "frontend", "studio", "agentkit", "mpa"):
+    for name in ("deploy", "init", "create", "web", "agentkit", "mpa"):
         assert name in result.output
+    for name in ("frontend", "studio"):
+        assert name not in veadk.commands
 
 
 def test_create_missing_required_param_named_error() -> None:

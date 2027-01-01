@@ -24,7 +24,7 @@ This module provides:
 * :func:`get_basic_catalog` -- the bundled Google "basic" catalog, ready to use.
 * :class:`BaseA2UICatalog` -- the class an enterprise subclasses to register its
   own components (the *backend half* of a custom component; the *frontend half*
-  is a ``frontend/src/a2ui/components/<Name>/`` directory that renders it).
+  is a renderer registered in the A2UI client).
 
 All ``a2ui`` imports are deferred so that importing this module never requires the
 optional ``a2ui-agent-sdk`` dependency unless a catalog is actually built.
@@ -150,8 +150,7 @@ class BaseA2UICatalog(abc.ABC):
     For full control, override :meth:`build` and return a ready
     ``(A2uiCatalog, examples_str)`` tuple yourself.
 
-    Each component declared in the catalog must have a matching frontend renderer
-    under ``frontend/src/a2ui/components/<ComponentName>/``.
+    Each component declared in the catalog must have a matching renderer in the A2UI client.
     """
 
     #: A2UI catalog version.

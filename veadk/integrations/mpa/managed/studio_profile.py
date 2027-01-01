@@ -97,21 +97,16 @@ def studio_profile_values(provider: str = "volcengine") -> dict:
         return values
     if provider != "byteplus":
         raise ValueError("Unsupported managed cloud provider")
-    from veadk.cli.studio_model_catalog import (
-        modelark_base_url,
-        studio_agent_model_name,
-    )
-
     from .provider import managed_host
 
     region = "ap-southeast-1"
-    model = studio_agent_model_name(provider)
+    model = "dola-seed-2-1-turbo-260628"
     values.update(
         {
             "cloud-provider": provider,
             "region": region,
             "model-name": model,
-            "model-api-base": modelark_base_url(provider),
+            "model-api-base": "https://ark.ap-southeast.bytepluses.com/api/v3",
         }
     )
     managed = values["managed"]

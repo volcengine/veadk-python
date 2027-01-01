@@ -1274,50 +1274,6 @@ async def test_provision_resolves_pg_before_template_and_overrides_inherited_cre
     ]
 
 
-def test_config_route_auto_does_not_call_cloud_or_return_credentials(
-    tmp_path, monkeypatch
-):
-    from fastapi import FastAPI
-    from fastapi.testclient import TestClient
-    from frontend.server import mpa_creation
-    from veadk.integrations.mpa.managed.pg_cloud import PGCloud
-
-    monkeypatch.setenv("VEADK_MPA_CONFIG_MODEL_AGENT_API_KEY", "test-model-key")
-    monkeypatch.setattr(mpa_creation, "load_volcengine_credentials", lambda *_: None)
-    start = AsyncMock(return_value={"id": "task"})
-    from veadk.integrations.mpa.managed.tasks import CreationTasks
-
-    tasks = CreationTasks(tmp_path / "tasks.sqlite3")
-    monkeypatch.setattr(tasks, "start", start)
-    app = FastAPI()
-    mpa_creation.mount_mpa_creation_routes(
-        app,
-        owner=lambda request: "user",
-        service=tasks,
-    )
-    cloud = AsyncMock(side_effect=AssertionError("No cloud calls on config inspection"))
-    monkeypatch.setattr(PGCloud, "call", cloud)
-    with TestClient(app) as client:
-        response = client.get("/web/mpa-creation/config?region=cn-beijing")
-        assert response.json()["postgresMode"] == "auto"
-        assert "postgresql://" not in response.text
-        payload = dict(
-            requestId="11111111-1111-4111-8111-111111111111",
-            agentId="mi-test",
-            region="cn-beijing",
-        )
-        assert (
-            client.post(
-                "/web/mpa-creation/tasks",
-                json={**payload, "pgHost": "old.example", "pgPort": "5432"},
-            ).status_code
-            == 400
-        )
-        assert client.post("/web/mpa-creation/tasks", json=payload).status_code == 202
-        assert "pgHost" not in start.call_args.args[1]
-    cloud.assert_not_awaited()
-
-
 @pytest.mark.asyncio
 async def test_bootstrap_deadline_preserves_identity_for_retry(tmp_path, monkeypatch):
     from veadk.integrations.mpa.managed.pg_bootstrap import prepare_postgres

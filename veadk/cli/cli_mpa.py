@@ -817,7 +817,7 @@ def create(
     # demand from the runtime; it is not printed here.
     agent_card = f"{public_endpoint.rstrip('/')}/.well-known/agent-card.json"
     click.echo("")
-    click.echo("Connect in AgentKit Studio (veadk studio) as a remote A2A agent:")
+    click.echo("Connect in your AgentKit Studio deployment as a remote A2A agent:")
     click.echo(f"  endpoint   : {public_endpoint}")
     click.echo(f"  agent-card : {agent_card}")
     click.echo(

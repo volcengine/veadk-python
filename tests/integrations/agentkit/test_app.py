@@ -122,6 +122,7 @@ def test_create_agentkit_app_preserves_platform_route_contract() -> None:
     assert server.short_term_memory.backend == "local"
 
     client = TestClient(app)
+    assert client.get("/webui").status_code == 404
     assert client.get("/ping").json() == {"status": "ok"}
     info = client.get("/web/agent-info/agent")
     assert info.status_code == 200

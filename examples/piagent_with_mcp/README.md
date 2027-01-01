@@ -64,10 +64,10 @@ Then run from the command line:
 uv run python examples/piagent_with_mcp/main.py
 ```
 
-Or run it in the VeADK frontend from the repository root:
+Or run it in the VeADK web debugger from the repository root:
 
 ```bash
-veadk frontend --agents-dir examples
+veadk web examples
 ```
 
 Select `piagent_with_mcp` in the app dropdown and ask:

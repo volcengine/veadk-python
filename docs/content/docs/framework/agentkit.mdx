@@ -11,8 +11,8 @@ title: "部署到 AgentKit"
 
 ## 公共应用组件
 
-通过 Studio 新生成的项目只保留 Agent 业务代码和一个精简的 `app.py`。AgentKit
-接口、健康检查、Agent 拓扑、内置 Web UI、短期记忆默认配置和可选的飞书生命周期
+通过独立部署的 Studio 生成的项目只保留 Agent 业务代码和一个精简的 `app.py`。AgentKit
+接口、健康检查、Agent 拓扑、短期记忆默认配置和可选的飞书生命周期
 由 `veadk.integrations.agentkit` 统一提供：
 
 ```python
@@ -31,7 +31,7 @@ HTTP 路由的 Runtime 级开关，默认值均为 `False`。工具开关替代�
 `enable_bff_tools` 字段。
 
 服务会提供 AgentKit 对话接口，以及 `/ping`、`/web/agent-info/{app_name}`、
-`/web/agent-graph`、`/web/search` 和内置 Web UI。完整生成结果可参考
+`/web/agent-graph` 和 `/web/search`。完整生成结果可参考
 [`examples/generated_agentkit_project`](https://github.com/volcengine/veadk-python/tree/main/examples/generated_agentkit_project)。
 
 `/web/agent-info/{app_name}` 会返回根 Agent 的名称、描述、模型、子 Agent、
@@ -87,7 +87,5 @@ YAML。部署页的“组件自动生成”环境变量分组会同步显示这�
 多实例部署应使用 MySQL、PostgreSQL 等数据库持久化短期记忆；如果 `run_sse` 返回
 404，界面也会提示检查是否因 in-memory 或 SQLite 会话落在不同实例。
 
-通过内置 Web UI 部署时，如果云端镜像构建失败，部署错误会显示经过凭据脱敏的
-构建日志关键片段，便于直接定位依赖解析或 Dockerfile 执行错误。
 
 `veadk agentkit` 透传了 AgentKit 的全部子命令（如 `build`、`deploy`、`status`、`destroy` 等）。完整命令列表与说明见 [AgentKit 命令兼容](/cn/docs/cli/agentkit-cli)，更详细的平台部署步骤见 [AgentKit 官方文档](https://volcengine.github.io/agentkit-sdk-python/content/2.agentkit-cli/1.overview.html)。

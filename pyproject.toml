@@ -49,23 +49,23 @@ dependencies = [
     "pymysql>=1.1.1,<2", # For MySQL database (short term memory)
     "aiomysql>=0.3.2,<0.4", # For async MySQL database (short term memory)
     "filetype>=1.2.0,<2",
-    "pypdfium2>=4.30.0", # Frontend PDF attachments are rendered as page images
+    "pypdfium2>=4.30.0", # PDF attachments are rendered as page images
     "pillow>=10.0.0", # Encode rendered PDF pages as PNG
-    "qrcode>=8,<9", # Render Feishu app-registration links for Studio setup and the qrcode_generate tool
+    "qrcode>=8,<9", # Used by the qrcode_generate tool
     "python-docx>=1.1.0,<2", # Read and write Word documents in document_parse/doc_generate
     "openpyxl>=3.1.0,<4", # Read and write Excel workbooks in document_parse/doc_generate
     "vikingdb-python-sdk>=0.1.32", # For Viking DB
     # 0.9.7 renames generated Session/Tool types; adapt callers before widening.
     "agentkit-sdk-python>=0.9.5,<0.9.7",
-    "websockets>=15,<16", # Stream temporary AgentKit Sandbox conversations
+    "websockets>=15,<16", # WebSocket connections for realtime and tunnels
     "openviking-sdk>=0.1.9",
     "python-frontmatter>=1.1.0,<2",
     "PyYAML>=6.0.2",
     "tos>=2.8.4,<2.9", # For TOS storage and Viking DB; 2.9.x pins wrapt 1.16.0
-    "httpx>=0.27,<1", # Secure server-side webpage fetching for Studio knowledge imports
-    "PyJWT[crypto]>=2.8,<3", # Sign GitHub App JWTs for PR review automation
-    "jsonschema>=4.23,<4.24", # Validate Studio BFF dynamic-tool arguments; litellm 1.83.x pins jsonschema 4.23.0
-    "trafilatura>=2.0,<2.1", # Extract webpage main content as Markdown for knowledge imports
+    "httpx>=0.27,<1", # HTTP clients for tools and integrations
+    "PyJWT[crypto]>=2.8,<3", # JWT validation for A2A
+    "jsonschema>=4.23,<4.24", # Validate tool arguments; litellm 1.83.x pins jsonschema 4.23.0
+    "trafilatura>=2.0,<2.1", # Extract webpage main content for document parsing
     "tomli>=2.0.1; python_version < '3.11'", # TOML parser for supported Python 3.10
 ]
 
@@ -166,9 +166,9 @@ dev = [
 [tool.setuptools.packages.find]
 include = [
     "veadk*",
-    "frontend*",
 ]
 exclude = [
+    "veadk.webui*",
     "assets*",
     "ide*",
     "tests*",
@@ -179,12 +179,10 @@ include-package-data = true
 
 [tool.setuptools.package-data]
 "veadk" = ["**/*"]
-"frontend.server" = [
-    "templates/**/*.tmpl",
-    "templates/**/.*.tmpl",
-    "skills/consts.json",
-    "mpa/contracts/mpa-p0/*.json",
-]
+
+[tool.setuptools.exclude-package-data]
+"veadk" = ["webui/*"]
+"*" = ["*.py[co]"]
 
 # Derive the package version from the latest git tag (e.g. tag "0.5.36"
 # publishes version 0.5.36). No version string is hardcoded anywhere; release

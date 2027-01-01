@@ -29,7 +29,7 @@ from veadk.cli.mpa_p0_contract import (
 
 ROOT = Path(__file__).resolve().parents[2]
 RUNNER = ROOT / "scripts" / "verify-mpa-p0-contract.sh"
-RESOURCE_DIR = ROOT / "frontend" / "server" / "mpa" / "contracts" / "mpa-p0"
+RESOURCE_DIR = ROOT / "veadk" / "integrations" / "mpa" / "contracts" / "mpa-p0"
 MATRIX = RESOURCE_DIR / "compatibility-matrix.json"
 
 
@@ -107,7 +107,7 @@ def test_preflight_rejects_malformed_or_secret_bearing_manifest(tmp_path: Path) 
     assert "must-not-be-accepted" not in result.stdout
 
 
-def test_default_matrix_path_is_owned_by_studio_mpa() -> None:
+def test_default_matrix_path_is_owned_by_mpa() -> None:
     assert default_matrix_path() == MATRIX
     assert MATRIX.is_file()
 
@@ -132,32 +132,3 @@ def test_malformed_present_matrix_is_not_hidden_by_fallback(
     monkeypatch.setattr(mpa_p0_contract, "default_matrix_path", lambda: matrix)
     with pytest.raises(ValueError):
         load_default_matrix()
-
-
-@pytest.mark.parametrize(
-    "filename", ["compatibility-matrix.json", "benchmark-report.schema.json"]
-)
-def test_studio_wheel_staging_carries_mpa_contract_resources(
-    tmp_path, filename
-) -> None:
-    from frontend.service.studio_release_server.publisher import (
-        stage_studio_wheel_source,
-    )
-
-    source = tmp_path / "source"
-    source.mkdir()
-    for filename_root in ("pyproject.toml", "README.md", "LICENSE"):
-        (source / filename_root).write_text("fixture")
-    (source / "veadk").mkdir()
-    (source / "veadk" / "__init__.py").write_text("")
-    relative = Path("frontend/server/mpa/contracts/mpa-p0") / filename
-    resource = source / relative
-    resource.parent.mkdir(parents=True)
-    expected = (RESOURCE_DIR / filename).read_bytes()
-    resource.write_bytes(expected)
-    assets = tmp_path / "assets"
-    assets.mkdir()
-    (assets / "index.html").write_text("fixture")
-    destination = tmp_path / "wheel-source"
-    stage_studio_wheel_source(source, assets, destination)
-    assert (destination / relative).read_bytes() == expected

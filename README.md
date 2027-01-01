@@ -83,7 +83,7 @@ print(res)
 ## AgentKit application
 
 Use the shared AgentKit application factory when your project needs AgentKit
-APIs, VeADK's bundled Web UI, health checks, and agent-topology endpoints. This
+APIs, health checks, and agent-topology endpoints. This
 keeps platform routes and lifecycle code out of your agent module:
 
 ```python
@@ -104,37 +104,10 @@ Enable them explicitly with `enable_studio_tools=True` and
 See [`examples/generated_agentkit_project`](examples/generated_agentkit_project)
 for a complete generated project.
 
-The Agent Server metadata endpoint reports the root Agent's name, description,
-model, sub-Agents, tools, skills, and mounted component summaries. Each Runtime
-row in Studio has explicit connect and info actions; the info panel's tabs switch
-between this live metadata and control-plane information without exposing prompts
-or credentials. The same metadata advertises mounted smart-search sources, so
-Studio can disable unavailable sources up front and query the Agent's web-search
-tool, KnowledgeBase, or long-term memory without exposing component credentials.
-Studio also manages user-owned Codex, OpenClaw, and Hermes AgentKit Sessions.
-Users can create, reopen, inspect, and explicitly delete each Agent; leaving a
-Codex conversation only disconnects it, while OpenClaw and Hermes expose their
-main interface and Terminal through Studio.
-When configuring skills, Studio can also browse account-scoped AgentKit Skill
-Spaces and their paginated skill lists by region and project. These requests are
-signed on the server, so browser clients never receive Volcengine credentials.
-
-The Studio deployment flow lists Feishu, knowledge-base, short-/long-term
-memory, and observability settings in their feature sections. Values entered
-there are mirrored in the deployment environment-variable summary and converted
-to VeADK runtime environment variables only when deploying; secrets are not
-written to generated source or exported YAML. For multi-instance runtimes, use
-a database-backed short-term memory store so sessions remain available across
-instances.
-
-When a cloud image build fails from the bundled Web UI, the deployment error
-includes a credential-safe excerpt from the build log so dependency and
-Dockerfile failures can be diagnosed directly.
-
-When Studio connects to an AgentKit Runtime, users can rate completed answers
-with like/dislike controls. Feedback is written server-side to per-Agent
-`{agent_name}_good_case` and `{agent_name}_bad_case` evaluation sets, with
-stable item keys so repeated clicks and rating changes remain idempotent.
+VeADK provides the AgentKit Runtime APIs for independently deployed Studio clients.
+For local debugging, run `veadk web`. The Python distribution no longer includes
+the Studio server or React assets, the `veadk studio` and `veadk frontend` commands,
+or the Runtime's bundled `/webui` page.
 
 ## Feishu bot channel
 

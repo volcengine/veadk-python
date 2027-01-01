@@ -14,13 +14,13 @@
 
 """A minimal, spec-conforming agent for the VeADK Web UI.
 
-Launch convention (same as `adk web`): run `veadk frontend` from the directory
+Launch convention (same as `adk web`): run `veadk web` from the directory
 *above* the agent folders. Every subdirectory whose name is a valid Python
 module and that exposes a module-level ``root_agent`` becomes a selectable app
 in the UI's dropdown (it is returned by ``/list-apps``).
 
     cd examples
-    veadk frontend            # lists web_demo (and the other agent folders)
+    veadk web            # lists web_demo (and the other agent folders)
 """
 
 from veadk import Agent

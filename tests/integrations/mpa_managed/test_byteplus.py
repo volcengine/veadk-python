@@ -23,10 +23,7 @@ from unittest.mock import AsyncMock
 
 import pytest
 from agentkit.toolkit.errors import ApiError
-from fastapi import FastAPI
-from fastapi.testclient import TestClient
 
-from frontend.server import mpa_creation
 from veadk.integrations.mpa.managed.config import (
     ConfigurationError,
     load_studio_profile,
@@ -147,46 +144,6 @@ def test_byteplus_never_reads_domestic_credentials(monkeypatch):
     cred = load_provider_credentials("byteplus")
     assert (cred.access_key_id, cred.session_token) == ("overseas-ak", "overseas-token")
     assert load_volcengine_credentials().access_key_id == "domestic-ak"
-
-
-def test_byteplus_routes_keep_provider_server_owned(tmp_path, monkeypatch):
-    monkeypatch.setattr(mpa_creation, "load_provider_credentials", lambda *_: None)
-    tasks = CreationTasks(tmp_path / "tasks.db")
-    tasks.start = AsyncMock(return_value={"taskId": "mock"})
-    app = FastAPI()
-    mpa_creation.mount_mpa_creation_routes(
-        app, owner=lambda _: "local", service=tasks, provider="byteplus"
-    )
-    body = {
-        "requestId": "11111111-1111-4111-8111-111111111111",
-        "name": "test-agent",
-        "region": "ap-southeast-1",
-    }
-    with TestClient(app) as client:
-        assert (
-            client.get("/web/mpa-creation/config?region=ap-southeast-1").json()[
-                "configured"
-            ]
-            is True
-        )
-        assert (
-            client.get("/web/mpa-creation/config?region=cn-beijing").json()[
-                "configured"
-            ]
-            is False
-        )
-        assert (
-            client.post(
-                "/web/mpa-creation/tasks", json={**body, "provider": "volcengine"}
-            ).status_code
-            == 422
-        )
-        assert client.post("/web/mpa-creation/tasks", json=body).status_code == 202
-    assert tasks.start.await_args is not None
-    assert tasks.start.await_args.args[1]["provider"] == "byteplus"
-    assert (
-        mpa_creation._studio_task_path("byteplus") != mpa_creation._studio_task_path()
-    )
 
 
 def test_runtime_sts_and_sdk_are_selected_inside_worker_thread(monkeypatch):

@@ -14,11 +14,8 @@
 
 """Demo agent showcasing A2UI (agent-driven UI).
 
-Run it with the bundled web UI:
-
-    veadk frontend --agents-dir examples
-
-then open http://127.0.0.1:8000 and ask e.g. "show me a flight status card".
+Serve it with ``adk api_server examples``, then ask "show me a flight status card"
+from an A2UI-compatible client.
 """
 
 import json

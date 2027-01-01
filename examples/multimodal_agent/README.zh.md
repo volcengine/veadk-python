@@ -1,21 +1,15 @@
-# 多模态 Agent
+# 多模态智能体
 
-这个 Demo 使用 VeADK frontend 的多模态链路分析图片、TXT/Markdown、PDF
-和视频，并挂载 `image_generate` 与 `video_generate` 工具。frontend 负责上传
-文件，`MultimodalMediaPlugin` 将文件还原为 Google GenAI Parts，再交给
-`doubao-seed-2-1-pro-260628` 分析；生成图片或视频时则调用对应工具。
+本示例演示智能体分析多模态输入并调用图片和视频生成工具。
 
-## 运行
-
-在仓库根目录执行：
+在仓库根目录启动本地调试界面：
 
 ```bash
 cp examples/multimodal_agent/.env.example .env
-uv run veadk frontend --agents-dir examples --dev
+uv run veadk web examples
 ```
 
-打开 <http://127.0.0.1:8000>，选择 `multimodal_agent`，然后通过输入框中的
-`+` 按钮上传一个或多个文件。
+在浏览器中选择 `multimodal_agent`。文件支持取决于客户端和模型。
 
 示例问题：
 
@@ -29,6 +23,4 @@ uv run veadk frontend --agents-dir examples --dev
 
 Agent 明确使用 VeADK 默认的 2.1 Pro 模型。图片与视频生成工具默认复用
 `MODEL_AGENT_API_KEY`；也可以分别设置 `MODEL_IMAGE_API_KEY` 和
-`MODEL_VIDEO_API_KEY`。本地上传默认保存在 `/tmp/veadk-media`；需要持久化时
-请配置 TOS。PDF 会在调用模型前自动渲染为页面图片，无需安装额外依赖或配置
-Agent callback。
+`MODEL_VIDEO_API_KEY`。

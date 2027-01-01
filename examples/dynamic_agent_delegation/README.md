@@ -27,18 +27,12 @@ Google ADK 的 `transfer_to_agent` 事件把当前任务移交给指定 Sub Agen
 set -a
 source .env
 set +a
-uv run veadk frontend \
-  --agents-dir examples \
-  --vite --dev \
-  --host 127.0.0.1 \
-  --port 8000 \
-  --provider volcengine \
-  --no-open
+uv run veadk web examples
 ```
 
 本地示例默认不启用 OAuth2 用户池，不需要传入用户池或客户端 UID。
 
-打开 `http://127.0.0.1:5174/`，选择 `dynamic_agent_delegation`。
+打开 `http://127.0.0.1:8000/`，选择 `dynamic_agent_delegation`。
 
 建议测试：
 

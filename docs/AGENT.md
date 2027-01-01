@@ -62,7 +62,7 @@
 
 - **入门**：installation, quickstart, troubleshooting, changelog
 - **核心能力**：agent（文件夹：index/model/responses-api/runtime/advanced/skills）, multi-agent, prompt, runner, tools（含 guardrail）, memory, knowledgebase, tunnel
-- **交互**：frontend（VeADK Web + VeADK Frontend）, a2ui
+- **交互**：frontend（VeADK Web）, a2ui
 - **安全**：security, inbound, api-key, oauth2-m2m, oauth2-user-federation, trusted-mcp, permission-policy
 - **可观测**：observability, tracing, ve-tracing, span-attributes
 - **部署**：vefaas, agentkit

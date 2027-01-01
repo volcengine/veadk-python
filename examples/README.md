@@ -27,15 +27,7 @@ It has independent dependencies and does not require the common VeADK setup belo
 | 11 | [Tracing](./11_tracing/) | Complex | Observe LLM/tool calls; dump or export spans |
 | 13 | [OpenViking](./13_openviking/) | Complex | Use OpenViking for knowledge retrieval and long-term memory |
 
-There are also frontend-focused demos that run with
-`veadk frontend --agents-dir examples`:
-
-- [`a2ui_agent/`](./a2ui_agent/) demonstrates agent-driven UI.
-- [`multimodal_agent/`](./multimodal_agent/) analyzes images, TXT/Markdown,
-  PDFs, and videos uploaded from the chat composer.
-
-For a deployable **full app** (web UI + agent API in one container, shipped to
-Volcengine AgentKit via `veadk agentkit`), see [`basic-app/`](./basic-app/).
+See also the [A2UI agent](./a2ui_agent/) and [multimodal agent](./multimodal_agent/).
 
 The examples are grouped by concept: 01–02 basics, 03 & 09 memory, 04–05 tools &
 knowledge, 06 & 10 multi-agent, 07–08 model behavior, 11 observability, and 13
