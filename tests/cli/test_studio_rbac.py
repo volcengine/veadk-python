@@ -117,6 +117,10 @@ def test_runtime_role_lookup_failure_finishes_deployment_and_allows_retry(
     monkeypatch.setenv("BYTEPLUS_SECRET_KEY", "test-sk")
     _stub_studio_runtime_role.side_effect = RuntimeError("IAM role lookup denied")
     monkeypatch.setattr(
+        "veadk.cli.cli_frontend._wait_for_cp_build_error_log_snapshot",
+        lambda read_snapshot: {},
+    )
+    monkeypatch.setattr(
         "agentkit.toolkit.sdk.launch",
         lambda **_kwargs: pytest.fail("IAM failure must stop deployment before launch"),
     )

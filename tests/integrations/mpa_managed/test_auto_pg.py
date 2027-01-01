@@ -1165,6 +1165,9 @@ async def test_provider_errors_do_not_expose_response_secrets(monkeypatch):
     def fail():
         raise ValueError("secret-value")
 
+    monkeypatch.setattr(
+        "veadk.integrations.mpa.managed.pg_cloud.asyncio.sleep", AsyncMock()
+    )
     with pytest.raises(DeploymentError) as error:
         await PGCloud(region="cn-beijing", credentials=fail).detail("ws")
     assert "secret-value" not in str(error.value)
