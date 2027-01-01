@@ -17,9 +17,9 @@ authors = [
 ]
 dependencies = [
     "async-timeout>=5,<6; python_version < '3.11'", # asyncio.timeout backport
-    "pydantic-settings==2.10.1", # Config management
+    "pydantic-settings>=2.10.1,<3", # Config management
     "a2a-sdk[http-server]>=1.4.0,<1.5.0", # For Google Agent2Agent protocol
-    "deprecated==1.2.18",
+    "deprecated>=1.2.18,<2",
     "google-adk>=2.7.0,<2.15.0", # For basic agent architecture
     # litellm and sqlalchemy are required by code paths veadk always uses
     # (LiteLlm models, sessions). google-adk ships them in base on 1.x but moved
@@ -35,20 +35,20 @@ dependencies = [
     "sqlalchemy[asyncio]>=2,<3", # google-adk sessions ([db] on 2.x)
     "opentelemetry-exporter-otlp>=1.37.0,<1.43",
     "opentelemetry-instrumentation-logging>=0.56b0,<0.64",
-    "wrapt==1.17.2", # For patching built-in functions
+    "wrapt>=1.17.2,<2", # For patching built-in functions
     "volcengine-python-sdk>=5.0.36", # For Volcengine API and Ark Responses context management
     "volcengine>=1.0.193", # For Volcengine sign and AgentKit Runtime API access
-    "agent-pilot-sdk==0.1.2", # Prompt optimization by Volcengine AgentPilot/PromptPilot toolkits
+    "agent-pilot-sdk>=0.1.2,<0.2", # Prompt optimization by Volcengine AgentPilot/PromptPilot toolkits
     "fastmcp>=2.12.3,<4", # For running MCP; 4.x requires mcp >=2
-    "trustedmcp==0.0.5", # For running TrustedMCP
-    "mcp==1.26.0", # Bumped to satisfy google-adk requirement
-    "cookiecutter==2.6.0", # For cloud deploy
-    "omegaconf==2.3.0", # For agent builder
+    "trustedmcp==0.0.5", # TrustedMcpSessionManager works around this version's transport API
+    "mcp>=1.26.0,<2", # The MCP toolsets and server use the 1.x SDK API
+    "cookiecutter>=2.6.0,<3", # For cloud deploy
+    "omegaconf>=2.3.0,<3", # For agent builder
     "psycopg2-binary>=2.9.10", # For PostgreSQL database (short term memory)
     "asyncpg>=0.29.0", # For async PostgreSQL database (short term memory)
-    "pymysql==1.1.1", # For MySQL database (short term memory)
-    "aiomysql==0.3.2", # For async MySQL database (short term memory)
-    "filetype==1.2.0",
+    "pymysql>=1.1.1,<2", # For MySQL database (short term memory)
+    "aiomysql>=0.3.2,<0.4", # For async MySQL database (short term memory)
+    "filetype>=1.2.0,<2",
     "pypdfium2>=4.30.0", # Frontend PDF attachments are rendered as page images
     "pillow>=10.0.0", # Encode rendered PDF pages as PNG
     "qrcode>=8,<9", # Render Feishu app-registration links for Studio setup and the qrcode_generate tool
@@ -59,7 +59,7 @@ dependencies = [
     "agentkit-sdk-python>=0.9.5,<0.9.7",
     "websockets>=15,<16", # Stream temporary AgentKit Sandbox conversations
     "openviking-sdk>=0.1.9",
-    "python-frontmatter==1.1.0",
+    "python-frontmatter>=1.1.0,<2",
     "PyYAML>=6.0.2",
     "tos>=2.8.4,<2.9", # For TOS storage and Viking DB; 2.9.x pins wrapt 1.16.0
     "httpx>=0.27,<1", # Secure server-side webpage fetching for Studio knowledge imports
@@ -119,7 +119,7 @@ extensions = [
 ]
 database = [
     "redis>=5.0",                   # For Redis database
-    "pymysql>=1.1.1",               # For MySQL database
+    "pymysql>=1.1.1,<2",            # For MySQL database
     "volcengine>=1.0.193",          # For Viking DB
     "mem0ai>=1.0.0,<2",             # For mem0; >=1.0 lifts the openai<1.110 cap (coexist with litellm openai 2.x), <2 keeps the kwargs add()/search() API veadk uses (2.x switched to an options object)
 ]

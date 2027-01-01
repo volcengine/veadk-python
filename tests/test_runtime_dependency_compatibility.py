@@ -20,6 +20,8 @@ except ModuleNotFoundError:  # pragma: no cover - exercised on Python 3.10.
     import tomli as tomllib
 from pathlib import Path
 
+from packaging.requirements import Requirement
+
 
 ROOT = Path(__file__).resolve().parents[1]
 GOOGLE_ADK_BASELINE = "google-adk>=2.7.0,<2.15.0"
@@ -61,3 +63,13 @@ def test_lock_metadata_matches_project_dependency_baseline() -> None:
         '\'eval\'", specifier = ">=2.7.0,<2.15.0" }'
     ) in lock
     assert OPENTELEMETRY_EXPORTER_LOCK_BASELINE in lock
+
+
+def test_mcp_dependency_allows_supported_1x_releases() -> None:
+    requirements = map(Requirement, _pyproject()["project"]["dependencies"])
+    mcp = next(req for req in requirements if req.name == "mcp")
+
+    assert "1.26.0" in mcp.specifier
+    assert "1.30.0" in mcp.specifier
+    assert "1.25.0" not in mcp.specifier
+    assert "2.0.0" not in mcp.specifier
