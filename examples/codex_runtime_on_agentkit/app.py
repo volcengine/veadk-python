@@ -16,8 +16,8 @@
 
 Serves the Google ADK FastAPI app (``/list-apps``, ``/run_sse``, sessions, ...)
 for the agents under ``./agents``. AgentKit runs this container with
-``python -m app`` on port 8000. Locally it is equivalent to
-``veadk frontend --dev --agents-dir examples/codex_runtime_on_agentkit/agents``.
+``python -m app`` on port 8000. For local API access, run
+``adk api_server examples/codex_runtime_on_agentkit/agents``.
 """
 
 import os

@@ -37,6 +37,14 @@ def sidecar_wheel(tmp_path_factory: pytest.TempPathFactory) -> Path:
         ignore=shutil.ignore_patterns("__pycache__", "*.pyc"),
     )
 
+    # Upgrading a source checkout can leave locally built UI assets and bytecode.
+    stale_ui = build_root / "veadk" / "webui" / "assets"
+    stale_ui.mkdir(parents=True)
+    (stale_ui / "local.js").write_text("local build")
+    cache = build_root / "veadk" / "cli" / "__pycache__"
+    cache.mkdir()
+    (cache / "cli_frontend.cpython-312.pyc").write_bytes(b"stale")
+
     destination = build_root / "dist"
     uv = shutil.which("uv")
     assert uv is not None, "uv is required to verify the release wheel"
@@ -67,6 +75,13 @@ def test_wheel_owns_sidecar_runtime_without_sdk_namespace_overlap(
 ) -> None:
     with ZipFile(sidecar_wheel) as archive:
         names = set(archive.namelist())
+
+    assert not any(name.startswith(("frontend/", "veadk/webui/")) for name in names)
+    assert not any(name.endswith((".pyc", ".pyo")) for name in names)
+    assert {
+        "veadk/integrations/mpa/contracts/mpa-p0/compatibility-matrix.json",
+        "veadk/integrations/mpa/contracts/mpa-p0/benchmark-report.schema.json",
+    } <= names
 
     runtime_prefix = "veadk/extensions/harness/sidecar_runtime/"
     expected_modules = {

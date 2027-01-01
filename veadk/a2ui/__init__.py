@@ -16,7 +16,7 @@
 
 Enable it on an agent with ``Agent(enable_a2ui=True)``. Enterprises register
 their own components by subclassing :class:`BaseA2UICatalog` (backend) plus a
-matching ``frontend/src/a2ui/components/<Name>/`` renderer (frontend).
+matching renderer in their A2UI client.
 """
 
 from veadk.a2ui.catalog import (

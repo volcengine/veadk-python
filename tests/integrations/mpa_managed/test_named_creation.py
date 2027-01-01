@@ -17,16 +17,12 @@
 import asyncio
 import io
 import json
-import re
 import sys
 from types import SimpleNamespace
 from unittest.mock import AsyncMock
 
 import pytest
-from fastapi import FastAPI
-from fastapi.testclient import TestClient
 
-from frontend.server import mpa_creation
 from tests.integrations.mpa_managed.test_agent_deployment import deployer, template
 from veadk.integrations.mpa.managed import runner
 from veadk.integrations.mpa.managed.tasks import CreationTasks, TaskError
@@ -39,76 +35,6 @@ def named_request(**values):
         "region": "cn-beijing",
         **values,
     }
-
-
-@pytest.fixture
-def routes(tmp_path, monkeypatch):
-    monkeypatch.setenv("VEADK_MPA_CONFIG_MODEL_AGENT_API_KEY", "test-model-key")
-    monkeypatch.setattr(mpa_creation, "load_volcengine_credentials", lambda *_: None)
-    service = CreationTasks(tmp_path / "tasks.db")
-    service.start = AsyncMock(return_value={"taskId": "test-task"})
-    app = FastAPI()
-
-    def mount_owner(request):
-        return request.headers.get("x-test-owner", "local")
-
-    mpa_creation.mount_mpa_creation_routes(app, owner=mount_owner, service=service)
-    with TestClient(app) as client:
-        yield client, service
-
-
-def test_new_creation_generates_owner_scoped_id_and_latest_images(routes):
-    client, service = routes
-    ids = []
-    for owner, request_id in [
-        ("local", "11111111-1111-4111-8111-111111111111"),
-        ("local", "11111111-1111-4111-8111-111111111111"),
-        ("another", "11111111-1111-4111-8111-111111111111"),
-        ("local", "22222222-2222-4222-8222-222222222222"),
-    ]:
-        response = client.post(
-            "/web/mpa-creation/tasks",
-            json=named_request(name="  support-agent  ", requestId=request_id),
-            headers={"x-test-owner": owner},
-        )
-        assert response.status_code == 202
-        call = service.start.await_args
-        payload = call.args[1]
-        assert payload["name"] == "support-agent"
-        assert re.fullmatch(r"mi-[0-9a-f]{24}", payload["agentId"])
-        ids.append(payload["agentId"])
-        assert "runtimeImage" not in payload and "workerImage" not in payload
-        registry = "agentkit-platform-2112682748-cn-beijing.cr.volces.com/mpa"
-        assert call.kwargs["images"] == {
-            "runtimeImage": f"{registry}/mpa_agent:latest",
-            "workerImage": f"{registry}/mpa_codex_worker:latest",
-        }
-    assert ids[0] == ids[1]
-    assert len(set(ids)) == 3
-
-
-@pytest.mark.parametrize(
-    "name", ["", "   ", "abc", "a" * 65, "中文名称", "bad/name", "bad\nname"]
-)
-def test_invalid_name_fails_before_task_creation(routes, name):
-    client, service = routes
-    assert (
-        client.post(
-            "/web/mpa-creation/tasks", json=named_request(name=name)
-        ).status_code
-        == 422
-    )
-    service.start.assert_not_called()
-
-
-def test_legacy_request_keeps_exact_payload_without_name(routes):
-    client, service = routes
-    legacy = named_request(
-        agentId="mi-existing", runtimeImage="registry.example/mpa:v1"
-    )
-    legacy.pop("name")
-    assert client.post("/web/mpa-creation/tasks", json=legacy).status_code == 202
-    assert service.start.await_args.args[1] == {**legacy, "description": ""}
 
 
 def test_named_runtime_preserves_generated_identity_and_existing_name():
@@ -163,14 +89,6 @@ def test_runner_forwards_optional_runtime_name(monkeypatch, name):
     assert runner.run() == 0
     assert provision.await_args is not None
     assert provision.await_args.kwargs["runtime_name"] == name
-
-
-def test_missing_name_and_legacy_id_is_rejected(routes):
-    client, service = routes
-    payload = named_request()
-    payload.pop("name")
-    assert client.post("/web/mpa-creation/tasks", json=payload).status_code == 422
-    service.start.assert_not_called()
 
 
 def test_task_preserves_name_in_child_protocol_and_rejects_changed_retry(tmp_path):

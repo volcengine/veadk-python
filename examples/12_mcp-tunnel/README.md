@@ -51,13 +51,12 @@ CLOUD_URL=http://127.0.0.1:8000 TUNNEL_TOKEN=... python connector.py
 curl "http://127.0.0.1:8000/tunnel/servers?agent=ops_agent"
 ```
 
-Then chat with `ops_agent` (e.g. via `veadk frontend --agents-dir agents` or the
+Then chat with `ops_agent` (e.g. via `veadk web agents` or the
 ADK API) and it can call `get_employee` / `add_numbers` running on your machine.
 
 ## Deploying the cloud side to AgentKit
 
-`app.py` is a normal ADK server, so it deploys like `examples/basic-app`
-(`veadk agentkit launch`). ⚠️ The tunnel needs a **WebSocket** through the
+`app.py` is a normal ADK server. Deploy it with `veadk agentkit launch`. ⚠️ The tunnel needs a **WebSocket** through the
 gateway — verify your gateway passes WS upgrade. Also note the registry is
 in-process: use a single replica (or sticky routing) until a shared registry is
 added.

@@ -12,7 +12,7 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
-"""Studio example that discovers resources and delegates to a dynamic agent."""
+"""Example that discovers resources and delegates to a dynamic agent."""
 
 from veadk import Agent
 from veadk.tools.builtin_tools.create_agent import CreateAgentToolset

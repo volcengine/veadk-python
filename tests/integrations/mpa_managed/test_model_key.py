@@ -454,14 +454,3 @@ def test_explicit_mode_never_queries_ark(monkeypatch):
         lambda **kw: pytest.fail("Unexpected Ark call"),
     )
     assert asyncio.run(model_key.resolve_model_key(profile, Cloud())) is profile
-
-
-def test_studio_role_already_grants_ark_read_permissions():
-    from veadk.cli.frontend_deploy_policy import FRONTEND_DEPLOY_POLICY
-
-    actions = {
-        action
-        for statement in FRONTEND_DEPLOY_POLICY["Statement"]
-        for action in statement["Action"]
-    }
-    assert {"ark:ListApiKeys", "ark:GetRawApiKey"} <= actions

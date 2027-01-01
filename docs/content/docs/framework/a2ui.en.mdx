@@ -27,7 +27,7 @@ The model decides whether to return UI based on the `instruction` — stating *w
 
 ## See it rendered
 
-A2UI is rendered by the frontend. Launch [VeADK Frontend](/en/docs/framework/frontend) and chat with the agent to see the returned cards and other components.
+Use an A2UI-compatible client to render the cards returned by the agent.
 
 ## Custom components
 
@@ -36,8 +36,4 @@ Beyond the built-in set, you can add your own components (a revenue chart, an or
 - **Backend**: declare a component catalog that tells the model which components are available;
 - **Frontend**: provide a renderer for each component.
 
-Pass your catalog to the agent's `a2ui_catalog` to enable it. For the frontend renderer, see [VeADK Frontend · Add enterprise components](/en/docs/framework/frontend#add-enterprise-components).
-
-<Callout type="info">
-  Components without a renderer fall back to a collapsible JSON view, so a mismatch never breaks the UI.
-</Callout>
+Pass your catalog as the agent's `a2ui_catalog` and register the corresponding renderers in your client.

@@ -25,13 +25,11 @@ import threading
 import traceback
 from collections.abc import AsyncIterator, Callable, Iterable, Mapping
 from contextlib import asynccontextmanager
-from pathlib import Path
 from typing import TYPE_CHECKING, Any, cast
 
 from agentkit.apps import AgentkitAgentServerApp
 from fastapi import FastAPI, HTTPException, Request, Response
-from fastapi.responses import FileResponse, StreamingResponse
-from fastapi.staticfiles import StaticFiles
+from fastapi.responses import StreamingResponse
 from google.adk.agents import LoopAgent, ParallelAgent, RunConfig, SequentialAgent
 from google.adk.agents.base_agent import BaseAgent
 from google.adk.agents.remote_a2a_agent import RemoteA2aAgent
@@ -566,40 +564,14 @@ def _add_introspection_routes(
         }
 
 
-def _mount_webui(app: FastAPI) -> None:
-    import veadk
-
-    webui_dir = Path(veadk.__file__).resolve().parent / "webui"
-    if not (webui_dir / "index.html").is_file():
-        return
-
-    if (webui_dir / "assets").is_dir():
-        app.mount(
-            "/assets",
-            StaticFiles(directory=str(webui_dir / "assets")),
-            name="webui-assets",
-        )
-
-    @app.get("/")
-    @app.get("/webui")
-    @app.get("/webui/{path:path}")
-    def webui(path: str = "") -> FileResponse:
-        del path
-        return FileResponse(webui_dir / "index.html")
-
-
 def _prioritize_platform_routes(app: FastAPI) -> None:
     priority_paths = {
-        "/",
         "/ping",
         "/web/agent-info/{app_name}",
         "/web/agent-draft/{app_name}",
         "/web/agent-graph",
         "/web/search",
         "/web/harness-sidecar/status",
-        "/assets",
-        "/webui",
-        "/webui/{path:path}",
     }
 
     def is_priority_route(route: Any) -> bool:
@@ -1055,7 +1027,7 @@ def create_agentkit_app(
     """Create an AgentKit-compatible FastAPI app for ``root_agent``.
 
     The app includes AgentKit's conversation APIs, VeADK health and topology
-    endpoints, the bundled Web UI, local short-term memory fallback, and the
+    endpoints, local short-term memory fallback, and the
     optional Feishu channel lifecycle.
 
     Args:
@@ -1134,7 +1106,6 @@ def create_agentkit_app(
         _configure_harness_extension_lifecycle(fastapi_app, harness_extension)
     _configure_codex_runtime_shutdown(fastapi_app)
     _add_introspection_routes(fastapi_app, root_agent, names, agent_draft)
-    _mount_webui(fastapi_app)
     _prioritize_platform_routes(fastapi_app)
     from veadk.integrations.agentkit.studio_routes import mount_studio_route_host
 

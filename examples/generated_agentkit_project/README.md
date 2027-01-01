@@ -1,6 +1,6 @@
 # Generated AgentKit project
 
-This example shows the output of VeADK Studio for a root customer-support Agent
+This example shows the output of a separately deployed Studio for a root customer-support Agent
 with one order assistant. Business logic lives under `agents/`; `app.py` only
 connects the Agent to VeADK's shared AgentKit application component.
 

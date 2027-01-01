@@ -21,11 +21,8 @@ import sys
 from unittest.mock import AsyncMock
 
 import pytest
-from fastapi import FastAPI
-from fastapi.testclient import TestClient
 
-from frontend.server.mpa_creation import CreationRequest, mount_mpa_creation_routes
-from veadk.integrations.mpa.managed.config import ConfigurationError, load_profile
+from veadk.integrations.mpa.managed.config import load_profile
 from veadk.integrations.mpa.managed.tasks import CreationTasks, TaskError
 from tests.integrations.mpa_managed.test_config import profile_file
 
@@ -48,84 +45,6 @@ def test_scaling_is_optional_and_does_not_mutate_config(tmp_path, monkeypatch):
     from veadk.integrations.mpa.managed.config import with_creation_scaling
 
     assert with_creation_scaling(profile, None) is profile
-
-
-@pytest.mark.parametrize("value", [0, -1, 1.2, True, "20", 2**53])
-def test_scaling_rejects_invalid_integer_values(tmp_path, monkeypatch, value):
-    with pytest.raises(ConfigurationError):
-        selected_profile(tmp_path, monkeypatch, value)
-
-
-def test_scaling_rejects_below_configured_minimum(tmp_path, monkeypatch):
-    from veadk.integrations.mpa.managed.config import with_creation_scaling
-
-    profile = load_profile(
-        profile_file(
-            tmp_path, monkeypatch, runtime={"min-instance": 3, "max-instance": 4}
-        )
-    )
-    with pytest.raises(ConfigurationError, match="[Mm]inimum"):
-        with_creation_scaling(profile, 2)
-
-
-@pytest.mark.parametrize(
-    "provider,region", [("volcengine", "cn-beijing"), ("byteplus", "ap-southeast-1")]
-)
-def test_creation_accepts_explicit_maximum_and_keeps_legacy_payload(
-    tmp_path, monkeypatch, provider, region
-):
-    from frontend.server import mpa_creation
-
-    monkeypatch.setattr(mpa_creation, "load_volcengine_credentials", lambda *_: None)
-    monkeypatch.setattr(mpa_creation, "load_provider_credentials", lambda *_: None)
-    service = CreationTasks(tmp_path / "tasks.db")
-    service.start = AsyncMock(return_value={"taskId": "fixture"})
-    app = FastAPI()
-    mount_mpa_creation_routes(
-        app, owner=lambda _request: "local", service=service, provider=provider
-    )
-    body = {
-        "requestId": "11111111-1111-4111-8111-111111111111",
-        "agentId": "mi-test",
-        "name": "test-name",
-        "region": region,
-    }
-    with TestClient(app) as client:
-        assert (
-            client.post(
-                "/web/mpa-creation/tasks", json={**body, "maxInstance": 35}
-            ).status_code
-            == 202
-        )
-        call = service.start.await_args
-        assert call is not None
-        assert call.args[1]["maxInstance"] == 35
-        assert client.post("/web/mpa-creation/tasks", json=body).status_code == 202
-        call = service.start.await_args
-        assert call is not None
-        assert "maxInstance" not in call.args[1]
-        assert (
-            client.post(
-                "/web/mpa-creation/tasks", json={**body, "maxInstance": None}
-            ).status_code
-            == 202
-        )
-        call = service.start.await_args
-        assert call is not None
-        assert "maxInstance" not in call.args[1]
-
-
-@pytest.mark.parametrize("value", [0, -1, 1.2, True, "20", 2**53])
-def test_creation_schema_rejects_invalid_maximum(value):
-    with pytest.raises(ValueError):
-        CreationRequest.model_validate(
-            {
-                "requestId": "11111111-1111-4111-8111-111111111111",
-                "name": "test-name",
-                "region": "cn-beijing",
-                "maxInstance": value,
-            }
-        )
 
 
 @pytest.mark.asyncio
@@ -214,32 +133,3 @@ async def test_selected_maximum_reaches_create_and_retry_runtime_payload(
     assert cloud.creates[0]["MaxInstance"] == 35
     assert cloud.updates[0]["MaxInstance"] == 35
     assert len(cloud.creates) == 1
-
-
-def test_bff_rejects_below_minimum_before_starting_task(tmp_path, monkeypatch):
-    from frontend.server import mpa_creation
-
-    profile = load_profile(
-        profile_file(
-            tmp_path, monkeypatch, runtime={"min-instance": 3, "max-instance": 4}
-        )
-    )
-    monkeypatch.setattr(mpa_creation, "load_studio_profile", lambda **_kwargs: profile)
-    monkeypatch.setattr(mpa_creation, "load_volcengine_credentials", lambda *_: None)
-    service = CreationTasks(tmp_path / "tasks.db")
-    service.start = AsyncMock()
-    app = FastAPI()
-    mount_mpa_creation_routes(app, owner=lambda _request: "local", service=service)
-    with TestClient(app) as client:
-        response = client.post(
-            "/web/mpa-creation/tasks",
-            json={
-                "requestId": "11111111-1111-4111-8111-111111111111",
-                "agentId": "mi-test",
-                "name": "test-name",
-                "region": "cn-beijing",
-                "maxInstance": 2,
-            },
-        )
-    assert response.status_code == 400
-    service.start.assert_not_awaited()

@@ -1,7 +1,7 @@
 #!/bin/sh
 # Install veadk-python from the feat/tunnel branch (which carries veadk/tunnel),
 # plus the WebSocket-capable server deps. Shallow + sparse clone keeps the fetch
-# small and reliable (see examples/basic-app for the rationale).
+# small and reliable.
 set -e
 
 BRANCH="feat/tunnel"

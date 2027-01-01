@@ -111,7 +111,7 @@ AgentKit 返回的 Runtime 子网 ID 顺序可能不同。创建和重试接受�
 
 ## 在 Studio 使用
 
-新执行 `veadk studio deploy` 后，托管创建会从服务端 VeFaaS 环境自动复用该 Studio 的 UserPool、客户端、Identity 地域和 `/oauth/callback`。Studio 无需创建 YAML，直接使用代码内置的北京地域 Runtime/worker 镜像及模型默认值，部署账号来自 STS；模型 API Key 在创建时使用部署凭据读取（见下文方舟 Key 自动发现）。独立 CLI YAML 若显式填写不同的 `user-pool-name`、`user-pool-client-name`、`identity-callback-url`、`identity-region` 或对应的 `managed.runtime.env` 值，配置检查会在云写入前失败。此前部署的 Studio 须重新部署才能获得这些值。没有 Studio 环境值的独立 `veadk mpa provision` 仍使用显式 YAML。共享 PostgreSQL Workspace 在后续创建 MPA 时才准备，并非部署时的 Identity 存储。
+使用独立部署的 Studio 时，托管创建会从服务端 VeFaaS 环境自动复用该 Studio 的 UserPool、客户端、Identity 地域和 `/oauth/callback`。Studio 无需创建 YAML，直接使用代码内置的北京地域 Runtime/worker 镜像及模型默认值，部署账号来自 STS；模型 API Key 在创建时使用部署凭据读取（见下文方舟 Key 自动发现）。独立 CLI YAML 若显式填写不同的 `user-pool-name`、`user-pool-client-name`、`identity-callback-url`、`identity-region` 或对应的 `managed.runtime.env` 值，配置检查会在云写入前失败。此前部署的 Studio 须重新部署才能获得这些值。没有 Studio 环境值的独立 `veadk mpa provision` 仍使用显式 YAML。共享 PostgreSQL Workspace 在后续创建 MPA 时才准备，并非部署时的 Identity 存储。
 
 选择**智能体 → MPA 智能体 → 创建 MPA 智能体**。三步依次填写基础信息、PostgreSQL 自动准备说明，以及 OpenViking 准备说明。填写 Runtime 名称（4–64 个 ASCII 字母、数字、下划线或连字符）。服务端生成智能体 ID 并注入 Agent 和 Worker，不再显示 ID 输入框。新创建使用 `agentkit-platform-2112682748-cn-beijing.cr.volces.com/mpa/mpa_agent:latest` 和 `agentkit-platform-2112682748-cn-beijing.cr.volces.com/mpa/mpa_codex_worker:latest`，不再显示镜像输入框。已提交任务重试保留原镜像选择。已有 Runtime 不会被重命名或自动升级。PG 步骤提供[火山引擎 AIDAP 控制台](https://console.volcengine.com/aidap/region:aidap+cn-beijing/)入口；服务端在提交后取得 Workspace 连接。OpenViking 步骤提供[OpenViking 控制台](https://console.volcengine.com/vikingdb/openviking/region:openviking+cn-beijing/)入口。北京新请求使用默认 VLM/Embedding 模型自动创建独立企业库，等待 READY，再由服务端取得 default 用户 API Key。库是付费保留资源，不随 MPA 删除。重试复用已登记库；创建结果不确定时需要管理员核实。新 API 创建库是否接受默认模型仍需真实验证。PG 凭据仍由服务端配置。BytePlus 和已提交手动请求仍同时填写 OpenViking 地址、资源 ID 和遮罩的 API Key 时，注入 `OPENVIKING_URL`、`OPENVIKING_RESOURCE_ID`、`OPENVIKING_API_KEY` 和 `OPENVIKING_USER=default`。手动模式三项全空时不注入这些变量，模板或参考 Runtime 中的旧值也不会继承。密钥不保存到浏览器草稿或任务 SQLite，浏览器重启后须重新填写。查看资源计划后在第三步提交。流程依次准备账号网络/APIG/IM Gateway、worker、独立业务库和 Skill Space，然后部署并检查 Runtime 和应用就绪状态。成功后刷新列表。
 
@@ -323,7 +323,7 @@ Ark 模式要求 `model-provider: openai` 和所选地域方舟 `/api/v3/` 地�
 
 ### BytePlus 托管创建 MPA
 
-在服务端进程中设置 `BYTEPLUS_ACCESS_KEY` / `BYTEPLUS_SECRET_KEY`，使用 `uv run veadk studio --provider byteplus --open` 启动。MPA 创建目前面向 `ap-southeast-1`，沿用三步表单及共享管理/业务 Workspace 布局。平台由服务端决定，不复用国内凭据及恢复文件。云端 `veadk studio deploy` 自动设置 `VEADK_MPA_BYTEPLUS_CREDENTIAL_FILE` 指向挂载的轮转 IAM 凭据文件；其他角色托管方式仍需显式配置文件。默认模型为现有海外 Studio ModelArk 模型；方舟 Key 发现要求海外 ListApiKeys/GetRawApiKey 权限及一个已有可用 Key。
+使用单独部署的 Studio，并在服务端配置 BytePlus 平台及凭据。MPA 创建目前面向 `ap-southeast-1`，沿用三步表单及共享管理/业务 Workspace 布局。平台由服务端决定，不复用国内凭据及恢复文件。Studio 部署设置 `VEADK_MPA_BYTEPLUS_CREDENTIAL_FILE` 指向挂载的轮转 IAM 凭据文件；其他角色托管方式仍需显式配置文件。默认模型为现有海外 Studio ModelArk 模型；方舟 Key 发现要求海外 ListApiKeys/GetRawApiKey 权限及一个已有可用 Key。
 
 目前没有海外默认镜像，仍使用现有公开 MPA/Worker 镜像，可通过服务端 `VEADK_MPA_BYTEPLUS_RUNTIME_IMAGE` / `VEADK_MPA_BYTEPLUS_WORKER_IMAGE` 覆盖；海外拉取及镜像兼容性需实际创建验证。`VEADK_MPA_BYTEPLUS_AIDAP_HOST` 可选指定部署对应的 AIDAP 主机名。服务开通、IAM 策略/API 可用性、配额及模型访问是账号前置条件；表单配置就绪不能证明这些资源可用。海外服务缺失时显式失败，不回退火山引擎。火山引擎默认配置及通用智能体聊天保持不变。
 
@@ -369,7 +369,7 @@ Runtime 创建/更新失败从结构化 SDK/HTTP 元信息及有界 JSON／SDK �
 
 ### 云端 Studio MPA IAM 凭据与 OpenViking 权限
 
-BytePlus `veadk studio deploy` 自动设置
+BytePlus Studio 部署 自动设置
 `VEADK_MPA_BYTEPLUS_CREDENTIAL_FILE=/var/run/secrets/iam/credential`，使用轮转的
 函数角色凭据，本地 AK/SK 用法不变。已有部署需重新部署以应用此设置并更新默认 Studio
 角色策略，两个平台的策略均补齐三个 OV 准备操作。自定义角色需单独具备等价授权。

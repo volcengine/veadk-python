@@ -46,13 +46,12 @@ CLOUD_URL=http://127.0.0.1:8000 TUNNEL_TOKEN=... python connector.py
 curl "http://127.0.0.1:8000/tunnel/servers?agent=ops_agent"
 ```
 
-随后与 `ops_agent` 对话（例如 `veadk frontend --agents-dir agents` 或走 ADK API），
+随后与 `ops_agent` 对话（例如 `veadk web agents` 或走 ADK API），
 它就能调用跑在你本机的 `get_employee` / `add_numbers`。
 
 ## 把云端部署到 AgentKit
 
-`app.py` 就是个普通 ADK server，可以像 `examples/basic-app` 那样部署
-（`veadk agentkit launch`）。⚠️ 隧道依赖经过网关的 **WebSocket** —— 需确认网关透传 WS upgrade。
+`app.py` 是一个普通的 ADK server，可用 `veadk agentkit launch` 部署。⚠️ 隧道依赖经过网关的 **WebSocket** —— 需确认网关透传 WS upgrade。
 另外 registry 是**进程内**的：在引入共享 registry 之前，请用单副本（或 sticky 路由）。
 
 ## 文件

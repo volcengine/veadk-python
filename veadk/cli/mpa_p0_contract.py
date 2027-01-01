@@ -61,9 +61,8 @@ DEFAULT_COMPATIBILITY_MATRIX = {
 
 def default_matrix_path() -> Path:
     return (
-        Path(__file__).resolve().parents[2]
-        / "frontend"
-        / "server"
+        Path(__file__).resolve().parents[1]
+        / "integrations"
         / "mpa"
         / "contracts"
         / "mpa-p0"

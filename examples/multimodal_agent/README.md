@@ -1,22 +1,15 @@
 # Multimodal Agent
 
-This demo uses the VeADK frontend's multimodal pipeline to analyze images,
-TXT/Markdown documents, PDFs, and videos, and mounts the `image_generate` and
-`video_generate` tools. The frontend uploads files, `MultimodalMediaPlugin`
-resolves them into Google GenAI Parts, and `doubao-seed-2-1-pro-260628` analyzes
-them. Image or video creation requests call the corresponding tool.
+This agent analyzes multimodal input and mounts image and video generation tools.
 
-## Run
-
-From the repository root:
+Launch the local debugger from the repository root:
 
 ```bash
 cp examples/multimodal_agent/.env.example .env
-uv run veadk frontend --agents-dir examples --dev
+uv run veadk web examples
 ```
 
-Open <http://127.0.0.1:8000>, select `multimodal_agent`, then use the `+` button
-in the composer to upload one or more files.
+Select `multimodal_agent` in the browser. Supported file inputs depend on the client and model.
 
 Example prompts:
 
@@ -30,7 +23,4 @@ Example prompts:
 
 The Agent explicitly uses VeADK's default 2.1 Pro model. The generation tools
 fall back to `MODEL_AGENT_API_KEY`; set `MODEL_IMAGE_API_KEY` and
-`MODEL_VIDEO_API_KEY` to override them independently. Local uploads are stored
-under `/tmp/veadk-media` by default; configure TOS for durable storage. PDFs
-are automatically rendered to page images before the model call, with no extra
-dependency or Agent callback required.
+`MODEL_VIDEO_API_KEY` to override them independently.

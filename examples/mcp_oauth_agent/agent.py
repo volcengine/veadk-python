@@ -19,9 +19,9 @@ Some MCP servers enforce inbound auth: a `tools/call` returns 401 unless an
 of any provider-specific SDK, this uses google-adk's built-in OAuth2 handling —
 give the toolset an OpenID Connect scheme plus client credentials and, on the
 first tool call, ADK emits an `adk_request_credential` event carrying an
-authorize URL. The web UI (`veadk frontend`) renders an authorization card; the
+authorize URL. An OAuth-capable client prompts for authorization; the
 user logs in at the provider; ADK exchanges the returned code for a token and
-replays the call with the bearer header. No extra client code is required.
+replays the call with the bearer header.
 
 Configure via environment variables (e.g. in a `.env` file):
 
@@ -35,9 +35,7 @@ Configure via environment variables (e.g. in a `.env` file):
     OIDC_CLIENT_ID      OAuth client id registered with the provider
     OIDC_CLIENT_SECRET  its client secret
     OIDC_REDIRECT_URI   a redirect URI registered on that client; default
-                        http://localhost:8000/ — where `veadk frontend` serves
-                        the UI — so the popup captures the ?code=... callback on
-                        its own origin (use http://localhost:5173/ with `--dev`)
+                        http://localhost:8000/. Set this to your client's actual callback URL.
 """
 
 import os
