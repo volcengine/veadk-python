@@ -3064,12 +3064,12 @@ def test_a_stalled_app_server_analysis_is_recovered_on_the_next_read(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     """Studio 重启后租约过期：下一次读取任务时交回沙箱内的脚本继续分析。"""
-    monkeypatch.delenv("AGENTKIT_MIGRATION_APP_SERVER", raising=False)
     gateway = FakeMigrationGateway()
-    service = MigrationService(gateway)
-    task_id, _uploaded = create_uploaded_task(service)
-    service._analysis_drivers.clear()
-
+    task_id, _ = create_uploaded_task(MigrationService(gateway))
+    source = json.loads(
+        gateway.files[(task_id, f"{MIGRATION_ROOT}/request/source.json")]
+    )
+    # Seed the sandbox state a restarted Studio would see, with no live worker.
     gateway.files[(task_id, f"{MIGRATION_ROOT}/control/analysis-driver.json")] = (
         json.dumps(
             {
@@ -3077,7 +3077,7 @@ def test_a_stalled_app_server_analysis_is_recovered_on_the_next_read(
                 "driver": "app-server",
                 "state": "running",
                 "attempt": 1,
-                "input_sha256": hashlib.sha256(source_zip()).hexdigest(),
+                "input_sha256": source["sha256"],
                 "started_at": 1.0,
                 "heartbeat_at": 1.0,
                 "owner_process": "gone",
@@ -3085,11 +3085,13 @@ def test_a_stalled_app_server_analysis_is_recovered_on_the_next_read(
         ).encode("utf-8")
     )
 
+    gateway.commands.clear()
+    monkeypatch.delenv("AGENTKIT_MIGRATION_APP_SERVER", raising=False)
+    service = MigrationService(gateway)
     assert service.recover_stalled_analysis(task_id, "owner-1") is True
-    operations = [operation for _, operation, _ in gateway.commands]
-    assert operations[-2:] == ["clear_analysis", "start_analysis"]
-    assert "codex exec" in gateway.commands[-1][2]
     assert service.recover_stalled_analysis(task_id, "owner-1") is False
+    assert [op for _, op, _ in gateway.commands] == ["clear_analysis", "start_analysis"]
+    assert "codex exec" in gateway.commands[-1][2]
 
 
 def test_upload_starts_read_only_codex_analysis_without_cli_inspection() -> None:
