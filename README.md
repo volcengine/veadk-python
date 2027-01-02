@@ -1,11 +1,7 @@
-<p align="center">
-    <img src="assets/images/logo.png" alt="Volcengine Agent Development Kit Logo" width="50%">
-</p>
-
 # Volcengine Agent Development Kit
 
 [![License](https://img.shields.io/badge/License-Apache_2.0-blue.svg)](LICENSE)
-[![Deepwiki](https://deepwiki.com/badge.svg)](https://deepwiki.com/volcengine/veadk-python)
+[![Ask DeepWiki](https://img.shields.io/badge/Ask-DeepWiki-blue.svg)](https://deepwiki.com/volcengine/veadk-python)
 
 An open-source kit for agent development, integrated the powerful capabilities of Volcengine.
 
@@ -79,50 +75,6 @@ agent = Agent()
 res = asyncio.run(agent.run("hello!"))
 print(res)
 ```
-
-## AgentKit application
-
-Use the shared AgentKit application factory when your project needs AgentKit
-APIs, health checks, and agent-topology endpoints. This
-keeps platform routes and lifecycle code out of your agent module:
-
-```python
-from veadk import Agent
-from veadk.integrations.agentkit import create_agentkit_app
-
-root_agent = Agent(name="customer_support")
-app = create_agentkit_app(
-    root_agent,
-    enable_studio_tools=True,
-)
-```
-
-Studio-owned dynamic tools and HTTP routes are separate Runtime capabilities.
-Enable them explicitly with `enable_studio_tools=True` and
-`enable_studio_routes=True`; both default to disabled.
-
-See [`examples/generated_agentkit_project`](examples/generated_agentkit_project)
-for a complete generated project.
-
-VeADK provides the AgentKit Runtime APIs for independently deployed Studio clients.
-For local debugging, run `veadk web`. The Python distribution no longer includes
-the Studio server or React assets, the `veadk studio` and `veadk frontend` commands,
-or the Runtime's bundled `/webui` page.
-
-## Feishu bot channel
-
-VeADK now provides `veadk.extensions.FeishuChannelExtension` for bridging a Feishu bot with a `Runner`. It maps `union_id` to `user_id`, and `thread_id` / `chat_id` to `session_id`, so VeADK memory and tracing can work directly in Feishu conversations.
-
-```python
-from veadk import Agent, Runner
-from veadk.extensions import FeishuChannelExtension
-
-agent = Agent()
-runner = Runner(agent=agent, app_name="feishu_demo")
-channel = FeishuChannelExtension(runner=runner)
-```
-
-Configure credentials with `TOOL_FEISHU_CHANNEL_APP_ID` and `TOOL_FEISHU_CHANNEL_APP_SECRET`, or in `config.yaml` under `tool.feishu_channel`.
 
 ## Contribution
 
