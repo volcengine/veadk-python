@@ -31,6 +31,10 @@ from opentelemetry.trace import Span, SpanKind, StatusCode
 from starlette.types import ASGIApp, Message, Receive, Scope, Send
 
 from veadk.tracing.telemetry import portal_metrics
+from veadk.tracing.telemetry.metric_session import (
+    current_metric_session,
+    session_metrics_enabled,
+)
 from veadk.utils.logger import get_logger, safe_info
 
 logger = get_logger(__name__)
@@ -152,6 +156,11 @@ class ModelTiming:
     def __init__(self, *, streaming: bool, model: str) -> None:
         self.streaming = streaming
         self.model = str(model)
+        # SDK streams can be consumed under a different ambient context later.
+        # Capture even None so out-of-session requests cannot acquire its ID.
+        self._metric_session_id = current_metric_session()
+        self._generation_end_ns: int | None = None
+        self._generation_disabled = False
         self.first_token_time: int | None = None
         self._first_output_ns: int | None = None
         self._last_output_ns: int | None = None
@@ -174,7 +183,7 @@ class ModelTiming:
             },
         )
 
-    def __enter__(self) -> ModelTiming:
+    def __enter__(self) -> ModelTiming:  # noqa: PYI034 - Keep the Python 3.10 return type.
         return self
 
     def observe(self, output_type: str | None) -> None:
@@ -198,13 +207,14 @@ class ModelTiming:
                 portal_metrics.Meters.LLM_STREAMING_TIME_TO_FIRST_TOKEN, duration
             )
         portal_metrics.portal_metric_recorder.record_model_ttft(
-            duration, model=self.model
+            duration, model=self.model, session_id=self._metric_session_id
         )
 
     def _observe_tpot(self, output_type: str) -> None:
         try:
             if self._completed:
                 self.disable_tpot()
+                self._generation_disabled = True
             now = time.monotonic_ns()
             if self._first_output_ns is None:
                 self._first_output_ns = now
@@ -213,7 +223,7 @@ class ModelTiming:
             self._last_output_ns = now
             self._output_count += 1
             self._output_types.add(output_type)
-        except Exception:
+        except Exception:  # noqa: BLE001 - Optional timing must not interrupt streaming.
             self.disable_tpot()
             logger.warning("Skipping TPOT because output timing is unavailable")
 
@@ -225,8 +235,18 @@ class ModelTiming:
         """Latch trusted usage; emission still requires a clean context exit."""
         if self._completed or self._ended:
             self.disable_tpot()
+            self._generation_disabled = True
         self._completed = True
         self._output_tokens = output_tokens
+        if session_metrics_enabled():
+            try:
+                # Use SDK completion, not context exit, so consumer work is excluded.
+                self._generation_end_ns = time.monotonic_ns()
+            except Exception:  # noqa: BLE001 - Optional telemetry cannot fail completion.
+                self._generation_disabled = True
+                logger.warning(
+                    "Skipping generation metric because timing is unavailable"
+                )
 
     def observe_ark(self, event: Any) -> None:
         """Inspect raw Responses metadata without interrupting model output."""
@@ -242,6 +262,7 @@ class ModelTiming:
                 self.disable_tpot()
             if event_type in {"response.incomplete", "response.failed", "error"}:
                 self.disable_tpot()
+                self._generation_disabled = True
             if event_type == "response.completed":
                 response = response_field(event, "response")
                 tokens = (
@@ -253,8 +274,10 @@ class ModelTiming:
                     if response_field(response, "status") == "completed"
                     else None
                 )
+                if response_field(response, "status") != "completed":
+                    self._generation_disabled = True
                 self.complete(tokens)
-        except Exception:
+        except Exception:  # noqa: BLE001 - Provider metadata must not break model output.
             self.disable_tpot()
             logger.warning("Skipping TPOT because Responses metadata is unavailable")
 
@@ -282,10 +305,32 @@ class ModelTiming:
                     portal_metrics.Meters.LLM_STREAMING_TIME_PER_OUTPUT_TOKEN, duration
                 )
             portal_metrics.portal_metric_recorder.record_model_tpot(
-                duration, model=self.model
+                duration, model=self.model, session_id=self._metric_session_id
             )
-        except Exception:
+        except Exception:  # noqa: BLE001 - Metric failures must not change model output.
             logger.warning("Failed to record model TPOT")
+
+    def _record_generation_duration(self) -> None:
+        """Emit one trustworthy streaming generation duration for this SDK attempt."""
+        if (
+            not session_metrics_enabled()
+            or not self.streaming
+            or not self._completed
+            or self._generation_disabled
+            or self._first_output_ns is None
+            or self._generation_end_ns is None
+        ):
+            return
+        # Both timestamps use the monotonic clock; wall-clock corrections do not
+        # change the elapsed interval. The instrument records seconds, not ns.
+        duration = (self._generation_end_ns - self._first_output_ns) / 1e9
+        if duration >= 0 and math.isfinite(duration):
+            try:
+                portal_metrics.portal_metric_recorder.record_model_generation_duration(
+                    duration, model=self.model, session_id=self._metric_session_id
+                )
+            except Exception:  # noqa: BLE001 - Exporter failures cannot fail a model call.
+                logger.warning("Failed to record model generation metric")
 
     def __exit__(
         self,
@@ -300,6 +345,7 @@ class ModelTiming:
             _record_error(self.span, exc_value, "llm_error")
         if exc_type is None and exc_value is None:
             self._record_tpot()
+            self._record_generation_duration()
         error_type = type(exc_value).__name__ if exc_value is not None else "none"
         elapsed_ms = round((time.monotonic() - self._log_start_monotonic) * 1000.0, 3)
         safe_info(

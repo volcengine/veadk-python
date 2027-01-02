@@ -41,6 +41,12 @@ def _default_apmplus_otel_exporter_endpoint() -> str:
 
 
 class OpenTelemetryConfig(BaseSettings):
+    metrics_session_enabled: bool = Field(
+        default=False,
+        alias="OBSERVABILITY_OPENTELEMETRY_METRICS_SESSION_ENABLED",
+        description="Add session_id to Portal and native ADK metrics for VeADK runs "
+        "(high cardinality).",
+    )
     trace_content: bool = Field(
         default=True,
         alias="OBSERVABILITY_OPENTELEMETRY_TRACE_CONTENT",

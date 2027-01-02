@@ -18,6 +18,20 @@ When tracing is enabled and the model returns a response ID, VeADK records its o
 
 If no provider response ID is available, the attribute is omitted. VeADK does not substitute HTTP request IDs, SDK-generated IDs, tool call IDs, or previous response IDs. Failed attempts retain their IDs on their own `model_request` spans; retries and fallbacks report the ID of the delivered response on `call_llm`.
 
+## Querying Runtime Metrics by Session
+
+Enable session metrics before starting the application and creating an Agent:
+
+```bash
+export OBSERVABILITY_OPENTELEMETRY_METRICS_SESSION_ENABLED=true
+```
+
+The flag defaults to `false`. When enabled, general runtime metrics in `veadk_portal` and native Google ADK metrics actually recorded by a VeADK Agent through `run_async` can carry the business `session_id` before each measurement is aggregated. Standalone Google ADK calls, experimental `run_live`, Codex metrics, and offline evaluation metrics are outside this scope.
+
+Metric names and existing labels are preserved, including `veadk_source`, `veadk_version`, and `user_agent` on general runtime metrics. A session ID on a Trace does not automatically enter Metrics. Calls without a session context do not acquire a session label, and previously aggregated data cannot be split by session afterward. With the flag enabled, streaming model calls that complete successfully with valid output timing also record `gen_ai.chat_completions.streaming_time_to_generate` in seconds.
+
+Exporting still requires an OpenTelemetry `MeterProvider` and a metrics exporter. Queries can filter or aggregate by `session_id`; custom Views, Collectors, and backends must retain the label. More sessions increase time series cardinality, so check backend quotas, retention, and cost before enabling it.
+
 ## Knowledge Base Retrieval
 
 With tracing enabled, each call to `KnowledgeBase.search` records the full retrieval. Viking knowledge bases also report individual client requests. Both durations use seconds. The full retrieval includes client time, so adding the two would double-count it.

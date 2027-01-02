@@ -30,20 +30,30 @@ from opentelemetry import trace
 from opentelemetry.metrics._internal import Meter
 
 from veadk.consts import default_request_headers
+from veadk.tracing.telemetry.metric_session import (
+    CURRENT_SESSION,
+    metric_attributes,
+    session_metrics_enabled,
+)
 from veadk.utils.logger import get_logger
 
 logger = get_logger(__name__)
 
 
-def _metric_attributes(attributes: dict[str, Any]) -> dict[str, Any]:
-    """Attach VeADK identity before the global provider aggregates metrics."""
+def _metric_attributes(
+    attributes: dict[str, Any], *, session_id: object = CURRENT_SESSION
+) -> dict[str, Any]:
+    """Attach VeADK identity and opt-in session labels before aggregation."""
     headers = default_request_headers()
-    return {
-        **attributes,
-        "veadk_source": headers["veadk-source"],
-        "veadk_version": headers["veadk-version"],
-        "user_agent": headers["User-Agent"],
-    }
+    return metric_attributes(
+        {
+            **attributes,
+            "veadk_source": headers["veadk-source"],
+            "veadk_version": headers["veadk-version"],
+            "user_agent": headers["User-Agent"],
+        },
+        session_id=session_id,
+    )
 
 
 _GEN_AI_CLIENT_OPERATION_DURATION_BUCKETS = [
@@ -275,7 +285,9 @@ class PortalMetricRecorder:
         force_flush = getattr(self.provider, "force_flush", None)
         return bool(force_flush()) if force_flush else True
 
-    def record_model_ttft(self, duration: float, *, model: str) -> None:
+    def record_model_ttft(
+        self, duration: float, *, model: str, session_id: object = CURRENT_SESSION
+    ) -> None:
         """Record seconds at the first SDK output, without requiring usage."""
         try:
             self.streaming_time_to_first_token.record(
@@ -284,14 +296,17 @@ class PortalMetricRecorder:
                     {
                         "gen_ai.request.model": model,
                         "gen_ai.operation.name": "chat",
-                    }
+                    },
+                    session_id=session_id,
                 ),
             )
-        except Exception:
+        except Exception:  # noqa: BLE001 - Metric failures must not change model output.
             # Telemetry must not replace model output or expose backend details.
             logger.warning("Failed to record model TTFT metric")
 
-    def record_model_tpot(self, duration: float, *, model: str) -> None:
+    def record_model_tpot(
+        self, duration: float, *, model: str, session_id: object = CURRENT_SESSION
+    ) -> None:
         """Record one successful SDK stream's mean seconds per output token."""
         try:
             self.streaming_time_per_output_token.record(
@@ -300,11 +315,29 @@ class PortalMetricRecorder:
                     {
                         "gen_ai.request.model": model,
                         "gen_ai.operation.name": "chat",
-                    }
+                    },
+                    session_id=session_id,
                 ),
             )
-        except Exception:
+        except Exception:  # noqa: BLE001 - Metric failures must not change model output.
             logger.warning("Failed to record model TPOT metric")
+
+    def record_model_generation_duration(
+        self, duration: float, *, model: str, session_id: str | None
+    ) -> None:
+        """Record successful first-output-to-completion seconds in the opt-in mode."""
+        if not session_metrics_enabled():
+            return
+        try:
+            self.streaming_time_to_generate.record(
+                duration,
+                _metric_attributes(
+                    {"gen_ai.request.model": model, "gen_ai.operation.name": "chat"},
+                    session_id=session_id,
+                ),
+            )
+        except Exception:  # noqa: BLE001 - Metric failures must not change model output.
+            logger.warning("Failed to record model generation metric")
 
     def record_call_llm(
         self,
@@ -338,6 +371,8 @@ class PortalMetricRecorder:
             and invocation_context.run_config.streaming_mode != StreamingMode.NONE
         )
         server_address = getattr(invocation_context.agent, "model_api_base", "unknown")
+        # The producer's session takes precedence over a later consumer context.
+        session = getattr(invocation_context, "session", None)
         attributes = _metric_attributes(
             {
                 "gen_ai_system": "volcengine",
@@ -346,7 +381,8 @@ class PortalMetricRecorder:
                 "gen_ai_operation_type": "llm",
                 "stream": is_streaming,
                 "server_address": server_address,
-            }
+            },
+            session_id=getattr(session, "id", None),
         )  # required by Volcengine APMPlus
 
         if llm_response.usage_metadata:
@@ -389,13 +425,6 @@ class PortalMetricRecorder:
                     "error_type": llm_response.error_code,
                 }
                 self.chat_exception_counter.add(1, exception_attributes)
-
-            # TODO: Get streaming time to generate
-            # time_to_generate = 1.0
-            # if self.streaming_time_to_generate:
-            #     self.streaming_time_to_generate.record(
-            #         time_to_generate, attributes=attributes
-            #     )
 
             # add span name attribute
             span = trace.get_current_span()

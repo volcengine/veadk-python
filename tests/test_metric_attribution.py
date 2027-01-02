@@ -35,6 +35,7 @@ from opentelemetry.util._once import Once
 
 from veadk.consts import default_request_headers
 from veadk.tracing.telemetry import portal_metrics
+from veadk.tracing.telemetry.metric_session import bind_metric_session
 from veadk.tracing.telemetry.portal_metrics import PortalMetricRecorder
 
 
@@ -51,12 +52,24 @@ def fresh_meter_provider(monkeypatch):
         provider.shutdown()
 
 
+@pytest.fixture(params=[False, True])
+def session_attribution(request, monkeypatch):
+    from veadk.config import settings
+
+    monkeypatch.setattr(
+        settings.opentelemetry_config, "metrics_session_enabled", request.param
+    )
+    with bind_metric_session("ambient-session"):
+        yield request.param
+
+
 @pytest.mark.parametrize("late_provider", [False, True])
 @pytest.mark.parametrize(
-    "operation", ["llm", "tool", "skill", "download", "load", "ttft", "tpot"]
+    "operation",
+    ["llm", "tool", "skill", "download", "load", "ttft", "tpot", "generation"],
 )
 def test_labels_reach_standard_otlp_exporter(
-    fresh_meter_provider, monkeypatch, late_provider, operation
+    fresh_meter_provider, session_attribution, monkeypatch, late_provider, operation
 ):
     reader = InMemoryMetricReader()
     provider = MeterProvider(metric_readers=[reader])
@@ -82,6 +95,7 @@ def test_labels_reach_standard_otlp_exporter(
             SimpleNamespace(
                 agent=SimpleNamespace(model_api_base="https://example.test"),
                 run_config=None,
+                session=SimpleNamespace(id="producer-session"),
             ),
             "event",
             LlmRequest(model="test-model"),
@@ -106,10 +120,17 @@ def test_labels_reach_standard_otlp_exporter(
         recorder.record_skill_load(attributes)
     elif operation == "ttft":
         recorder.record_model_ttft(0.1, model="test-model")
-    else:
+    elif operation == "tpot":
         recorder.record_model_tpot(0.2, model="test-model")
+    else:
+        recorder.record_model_generation_duration(
+            0.3, model="test-model", session_id="producer-session"
+        )
 
     data = reader.get_metrics_data()
+    if operation == "generation" and not session_attribution:
+        assert data is None
+        return
     assert data is not None
     headers = default_request_headers()
     expected = {
@@ -117,6 +138,12 @@ def test_labels_reach_standard_otlp_exporter(
         "veadk_version": headers["veadk-version"],
         "user_agent": headers["User-Agent"],
     }
+    if session_attribution:
+        expected["session_id"] = (
+            "producer-session"
+            if operation in ("llm", "generation")
+            else "ambient-session"
+        )
     metrics = [
         m for r in data.resource_metrics for s in r.scope_metrics for m in s.metrics
     ]
@@ -124,6 +151,8 @@ def test_labels_reach_standard_otlp_exporter(
     for metric in metrics:
         for point in metric.data.data_points:
             assert {k: point.attributes.get(k) for k in expected} == expected
+            if not session_attribution:
+                assert "session_id" not in point.attributes
             assert not any(
                 k in point.attributes
                 for k in ("x-byteapm-appkey", "X-Client-Request-Id", "x-is-encrypted")
