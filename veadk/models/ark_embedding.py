@@ -83,7 +83,17 @@ class ArkEmbedding(BaseEmbedding):
         num_workers: Optional[int] = None,
         **kwargs: Any,
     ) -> None:
-        additional_kwargs = additional_kwargs or {}
+        additional_kwargs = dict(additional_kwargs or {})
+        if default_headers:
+            # Ark takes headers on each request. Explicit options win regardless of case.
+            extra = additional_kwargs.get("extra_headers") or {}
+            overrides = {name.lower() for name in extra}
+            headers = {
+                name: value
+                for name, value in default_headers.items()
+                if name.lower() not in overrides
+            }
+            additional_kwargs["extra_headers"] = {**headers, **extra}
         if dimensions is not None:
             additional_kwargs["dimensions"] = dimensions
 
