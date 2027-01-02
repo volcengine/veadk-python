@@ -71,8 +71,8 @@ jobs:
         source .venv/bin/activate
         # `codex_smoke` is excluded here rather than relying on its
         # CODEX_RUN_SMOKE opt-in alone: it spawns a real Codex subprocess and
-        # binds two real loopback ports, which must never run under `-n 16`.
-        pytest -n 16 -m "not codex_smoke"
+        # binds two real loopback ports, so it must run outside xdist.
+        pytest -n 8 --dist worksteal --durations=30 -m "not codex_smoke"
 
   # Real Codex binary + real OS sandbox + real shim socket, against a stubbed
   # model backend (no credentials, no network egress). Kept out of the matrix
