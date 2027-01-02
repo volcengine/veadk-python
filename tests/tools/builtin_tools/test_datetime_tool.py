@@ -227,6 +227,20 @@ def test_diff_zero():
     assert result["human"] == "0:00:00"
 
 
+@pytest.mark.parametrize(
+    ("start", "end", "seconds", "human"),
+    [
+        ("2026-03-08 01:30:00", "2026-03-08 03:30:00", 3600, "1:00:00"),
+        ("2026-11-01 00:30:00", "2026-11-01 02:30:00", 10800, "3:00:00"),
+    ],
+)
+def test_diff_reports_elapsed_time_across_dst(start, end, seconds, human):
+    result = datetime_tool("diff", value=start, value2=end, timezone="America/New_York")
+    assert result["seconds"] == seconds
+    assert result["days"] == pytest.approx(seconds / 86400)
+    assert result["human"] == human
+
+
 def test_diff_negative_seconds():
     result = datetime_tool(
         "diff",
