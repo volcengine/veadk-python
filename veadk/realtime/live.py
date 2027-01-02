@@ -317,8 +317,14 @@ class DoubaoAsyncSession(AsyncSession):
                 # End event of synthesized audio
                 server_content["turnComplete"] = True
 
+        live_response: dict[str, Any] = {}
+        if server_content:
+            live_response["serverContent"] = server_content
+        if usage_metadata:
+            live_response["usageMetadata"] = usage_metadata
+
         return types.LiveServerMessage._from_response(
-            response={"serverContent": server_content, "usageMetadata": usage_metadata},
+            response=live_response,
             kwargs=parameter_model.model_dump(),
         )
 
