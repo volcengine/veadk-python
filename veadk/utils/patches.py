@@ -403,25 +403,44 @@ def patch_adk_build_graph_serialization() -> None:
         logger.warning(f"Skip ADK build_graph serialization patch: {e}")
 
 
-# Substrings / exception type names that signal a dead MCP session (server
-# restart, scale-down, idle expiry) or a broken transport — all recoverable by
-# dropping the cached session and reconnecting.
-_MCP_DEAD_MSGS = (
+# Substrings / exception type names indicating that the MCP server explicitly
+# rejected a stale session or that the client failed before executing a tool
+# call — safe to drop cached sessions and retry once even for tool calls.
+_MCP_PRE_EXEC_MSGS = (
+    "failed to create mcp session",
+    "mcp session task has not been started",
+    "mcp session task has already terminated",
+)
+_MCP_SESSION_REJECTED_MSGS = (
     "invalid session id",
     "session may have expired or does not exist",
     "session terminated",
-    "connection lost",
 )
-_MCP_DEAD_TYPES = frozenset(
+_MCP_SAFE_RETRY_TYPES = frozenset(
+    {
+        "ConnectError",
+    }
+)
+
+# Substrings / exception type names indicating a broken transport whose outcome
+# for an in-flight tool call is unknown. Safe to retry for read-only discovery
+# (e.g. `McpToolset.get_tools`), but for `McpTool._run_async_impl` we only drop
+# stale sessions and re-raise so side-effecting tools are never replayed twice.
+_MCP_AMBIGUOUS_DEAD_MSGS = ("connection lost",)
+_MCP_AMBIGUOUS_DEAD_TYPES = frozenset(
     {
         "BrokenResourceError",
         "ClosedResourceError",
         "EndOfStream",
         "RemoteProtocolError",
         "ReadError",
-        "ConnectError",
     }
 )
+
+_MCP_DEAD_MSGS = (
+    _MCP_PRE_EXEC_MSGS + _MCP_SESSION_REJECTED_MSGS + _MCP_AMBIGUOUS_DEAD_MSGS
+)
+_MCP_DEAD_TYPES = _MCP_SAFE_RETRY_TYPES | _MCP_AMBIGUOUS_DEAD_TYPES
 
 
 def _is_dead_mcp_session(error: BaseException) -> bool:
@@ -433,9 +452,27 @@ def _is_dead_mcp_session(error: BaseException) -> bool:
     )
 
 
-def _retry_once_on_dead_mcp_session(func):
+def _is_safe_mcp_tool_retry(error: BaseException) -> bool:
+    """Return True only when the error guarantees the tool did not execute."""
+    message = str(error).lower()
+    if any(s in message for s in _MCP_PRE_EXEC_MSGS):
+        return True
+    if any(s in message for s in _MCP_AMBIGUOUS_DEAD_MSGS):
+        return False
+    if type(error).__name__ in _MCP_SAFE_RETRY_TYPES:
+        return True
+    return any(s in message for s in _MCP_SESSION_REJECTED_MSGS)
+
+
+def _retry_once_on_dead_mcp_session(func, *, retry_on_ambiguous_error: bool = True):
     """Wrap an MCP coroutine so that, on a dead-session/broken-transport error,
-    it closes the manager's cached sessions (recreated lazily) and retries once.
+    it closes the manager's cached sessions (recreated lazily) and retries once
+    when replaying is safe.
+
+    When ``retry_on_ambiguous_error`` is ``False`` (used for tool execution),
+    ambiguous mid-call transport failures still drop stale sessions so the next
+    call reconnects cleanly, but the error is re-raised without replaying the
+    tool call.
 
     Applies to any object exposing ``_mcp_session_manager`` (McpTool, McpToolset).
     """
@@ -448,6 +485,18 @@ def _retry_once_on_dead_mcp_session(func):
             task = asyncio.current_task()
             cancelling = getattr(task, "cancelling", None)  # py>=3.11
             if (cancelling and cancelling() > 0) or not _is_dead_mcp_session(error):
+                raise
+            if not retry_on_ambiguous_error and not _is_safe_mcp_tool_retry(error):
+                logger.warning(
+                    f"Dropping dead MCP session without replaying {func.__qualname__} "
+                    f"after ambiguous transport error: {error}"
+                )
+                try:
+                    await self._mcp_session_manager.close()
+                except Exception as close_error:
+                    logger.warning(
+                        f"Failed to close dead MCP session after ambiguous error: {close_error}"
+                    )
                 raise
             logger.info(f"Reconnecting MCP after dead session: {func.__qualname__}")
             await self._mcp_session_manager.close()  # drop all stale sessions
@@ -462,21 +511,32 @@ def patch_mcp_session_retry() -> None:
     ADK caches MCP sessions but does not recreate them when the server restarts
     or scales down, so calls fail with "Session terminated" / broken transport.
     This wraps ``McpTool._run_async_impl`` and ``McpToolset.get_tools`` to drop
-    the dead session and retry once. No-op if the google-adk internals are
-    unavailable (e.g. after an incompatible upgrade).
+    the dead session and retry once when safe. For ``McpTool._run_async_impl``,
+    ambiguous transport errors (where the server may have already executed the
+    tool) only drop stale sessions and re-raise without replaying. No-op if the
+    google-adk internals are unavailable (e.g. after an incompatible upgrade).
     """
     try:
         from google.adk.tools.mcp_tool.mcp_tool import McpTool
         from google.adk.tools.mcp_tool.mcp_toolset import McpToolset
 
         # McpTool is the base for MCPTool (which does not override the method).
-        for cls, method in ((McpTool, "_run_async_impl"), (McpToolset, "get_tools")):
+        for cls, method, retry_ambiguous in (
+            (McpTool, "_run_async_impl", False),
+            (McpToolset, "get_tools", True),
+        ):
             if getattr(cls, "_veadk_mcp_retry_patched", False):
                 continue
             original = getattr(
                 getattr(cls, method), "__wrapped__", getattr(cls, method)
             )
-            setattr(cls, method, _retry_once_on_dead_mcp_session(original))
+            setattr(
+                cls,
+                method,
+                _retry_once_on_dead_mcp_session(
+                    original, retry_on_ambiguous_error=retry_ambiguous
+                ),
+            )
             cls._veadk_mcp_retry_patched = True
     except Exception as e:  # pragma: no cover - defensive across adk versions
         logger.warning(f"Skip MCP session-retry patch: {e}")
