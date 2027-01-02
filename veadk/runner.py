@@ -12,6 +12,7 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
+from contextvars import ContextVar, Token
 import functools
 import os
 import time
@@ -47,6 +48,19 @@ from veadk.utils.logger import (
 from veadk.utils.misc import formatted_timestamp, read_file_to_bytes
 
 logger = get_logger(__name__)
+
+
+_upload_inline_data_to_tos_overrides: ContextVar[frozenset[int]] = ContextVar(
+    "veadk_upload_inline_data_to_tos_overrides",
+    default=frozenset(),
+)
+
+
+def _should_upload_inline_data_to_tos(runner: object) -> bool:
+    return bool(
+        getattr(runner, "upload_inline_data_to_tos", False)
+        or id(runner) in _upload_inline_data_to_tos_overrides.get()
+    )
 
 
 def _elapsed_ms(start: float) -> float:
@@ -86,8 +100,9 @@ async def pre_run_process(self, process_func, new_message, user_id, session_id):
         Exception: Propagated if ``process_func`` raises and does not handle it.
     """
     if new_message.parts:
+        should_upload = _should_upload_inline_data_to_tos(self)
         for part in new_message.parts:
-            if part.inline_data and self.upload_inline_data_to_tos:
+            if part.inline_data and should_upload:
                 await process_func(
                     part,
                     self.app_name,
@@ -575,86 +590,91 @@ class Runner(ADKRunner):
             f"[turn-dispatch] run begin session_id={session_id} "
             f"messages={message_count}",
         )
+        upload_token: Token[frozenset[int]] | None = None
         if upload_inline_data_to_tos:
-            _upload_inline_data_to_tos = self.upload_inline_data_to_tos
-            self.upload_inline_data_to_tos = upload_inline_data_to_tos
-
-        if not run_config:
-            run_config = RunConfig(
-                # streaming_mode=stream_mode,
-                max_llm_calls=int(getenv("MODEL_AGENT_MAX_LLM_CALLS", 100)),
-            )
-        logger.info(f"Run config: {run_config}")
-
-        if hasattr(self.agent, "skills") and self.agent.skills:
-            from veadk.tools.skills_tools.session_path import initialize_session_path
-
-            initialize_session_path(session_id)
-
-        user_id = user_id or self.user_id
-
-        converted_messages: list = _convert_messages(
-            messages, self.app_name, user_id, session_id
-        )
-
-        if self.short_term_memory:
-            session = await self.short_term_memory.create_session(
-                app_name=self.app_name, user_id=user_id, session_id=session_id
-            )
-            assert session, (
-                f"Failed to create session with app_name={self.app_name}, user_id={user_id}, session_id={session_id}, "
-            )
-            logger.debug(
-                f"Auto create session: {session.id}, user_id: {session.user_id}, app_name: {self.app_name}",
+            upload_token = _upload_inline_data_to_tos_overrides.set(
+                _upload_inline_data_to_tos_overrides.get() | {id(self)}
             )
 
-        final_output = ""
-        for converted_message in converted_messages:
-            try:
-
-                @(run_processor or self.run_processor).process_run(
-                    runner=self, message=converted_message
+        try:
+            if not run_config:
+                run_config = RunConfig(
+                    # streaming_mode=stream_mode,
+                    max_llm_calls=int(getenv("MODEL_AGENT_MAX_LLM_CALLS", 100)),
                 )
-                async def event_generator():
-                    async for event in self.run_async(
-                        user_id=user_id,
-                        session_id=session_id,
-                        new_message=converted_message,
-                        run_config=run_config,
-                    ):
-                        yield event
+            logger.info(f"Run config: {run_config}")
 
-                async for event in event_generator():
-                    if event.content is not None and event.content.parts:
-                        for part in event.content.parts:
-                            if (
-                                not part.thought
-                                and part.text
-                                and len(part.text.strip()) > 0
-                            ):
-                                final_output = part.text
-                                break
-            except LlmCallsLimitExceededError as e:
-                logger.warning(f"Max number of llm calls limit exceeded: {e}")
-                final_output = ""
+            if hasattr(self.agent, "skills") and self.agent.skills:
+                from veadk.tools.skills_tools.session_path import (
+                    initialize_session_path,
+                )
 
-        # try to save tracing file
-        if save_tracing_data:
-            trace_start = time.monotonic()
-            safe_info(
-                logger, f"[turn-dispatch] trace save begin session_id={session_id}"
-            )
-            self.save_tracing_file(session_id)
-            safe_info(
-                logger,
-                f"[turn-dispatch] trace save end session_id={session_id} "
-                f"elapsed_ms={_elapsed_ms(trace_start)}",
+                initialize_session_path(session_id)
+
+            user_id = user_id or self.user_id
+
+            converted_messages: list = _convert_messages(
+                messages, self.app_name, user_id, session_id
             )
 
-        self._print_trace_id()
+            if self.short_term_memory:
+                session = await self.short_term_memory.create_session(
+                    app_name=self.app_name, user_id=user_id, session_id=session_id
+                )
+                assert session, (
+                    f"Failed to create session with app_name={self.app_name}, user_id={user_id}, session_id={session_id}, "
+                )
+                logger.debug(
+                    f"Auto create session: {session.id}, user_id: {session.user_id}, app_name: {self.app_name}",
+                )
 
-        if upload_inline_data_to_tos:
-            self.upload_inline_data_to_tos = _upload_inline_data_to_tos  # type: ignore
+            final_output = ""
+            for converted_message in converted_messages:
+                try:
+
+                    @(run_processor or self.run_processor).process_run(
+                        runner=self, message=converted_message
+                    )
+                    async def event_generator():
+                        async for event in self.run_async(
+                            user_id=user_id,
+                            session_id=session_id,
+                            new_message=converted_message,
+                            run_config=run_config,
+                        ):
+                            yield event
+
+                    async for event in event_generator():
+                        if event.content is not None and event.content.parts:
+                            for part in event.content.parts:
+                                if (
+                                    not part.thought
+                                    and part.text
+                                    and len(part.text.strip()) > 0
+                                ):
+                                    final_output = part.text
+                                    break
+                except LlmCallsLimitExceededError as e:
+                    logger.warning(f"Max number of llm calls limit exceeded: {e}")
+                    final_output = ""
+
+            # try to save tracing file
+            if save_tracing_data:
+                trace_start = time.monotonic()
+                safe_info(
+                    logger, f"[turn-dispatch] trace save begin session_id={session_id}"
+                )
+                self.save_tracing_file(session_id)
+                safe_info(
+                    logger,
+                    f"[turn-dispatch] trace save end session_id={session_id} "
+                    f"elapsed_ms={_elapsed_ms(trace_start)}",
+                )
+
+            self._print_trace_id()
+        finally:
+            if upload_token is not None:
+                _upload_inline_data_to_tos_overrides.reset(upload_token)
 
         safe_info(
             logger,
