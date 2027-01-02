@@ -104,7 +104,7 @@ def extract_feedback_sample(
         event = events[index]
         if not isinstance(event, dict) or str(event.get("author") or "") != "user":
             continue
-        text = _visible_event_text(event)
+        text = _visible_event_text(event).strip()
         if text:
             user_index = index
             user_text = text
@@ -156,4 +156,4 @@ def _visible_event_text(event: dict[str, Any]) -> str:
         text = part.get("text")
         if isinstance(text, str):
             text_parts.append(text)
-    return "".join(text_parts).strip()
+    return "".join(text_parts)

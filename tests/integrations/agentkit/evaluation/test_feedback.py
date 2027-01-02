@@ -113,3 +113,27 @@ def test_feedback_identifiers_are_stable() -> None:
         session_id="session-1",
         message_id="event-1",
     )
+
+
+def test_feedback_preserves_whitespace_between_answer_events() -> None:
+    def event(identifier, author, *parts):
+        return {"id": identifier, "author": author, "content": {"parts": list(parts)}}
+
+    events = [
+        event("question", "user", {"text": "  Show the result  "}),
+        event("prefix", "agent", {"text": "The result "}),
+        event("hidden", "agent", {"text": "not visible", "thought": True}),
+        event("label", "agent", {"text": "is:"}),
+        event("break", "agent", {"text": "\n\n"}),
+        event("answer", "agent", {"text": "    42"}, {"text": "\n"}),
+    ]
+    sample = extract_feedback_sample(
+        {"id": "session", "events": events},
+        target_event_id="answer",
+        runtime_id="runtime",
+        agent_name="agent",
+        user_id="user",
+    )
+
+    assert sample.input == "Show the result"
+    assert sample.output == "The result is:\n\n    42"
