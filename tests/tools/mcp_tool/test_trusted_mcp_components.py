@@ -12,16 +12,21 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
+import asyncio
 import sys
 import unittest
+from contextlib import AsyncExitStack
 from unittest import mock
-import asyncio
 
-from veadk.tools.mcp_tool.trusted_mcp_toolset import TrustedMcpToolset
+from google.adk.tools.mcp_tool.mcp_session_manager import (
+    MCPSessionManager,
+    StreamableHTTPConnectionParams,
+)
+
 from veadk.tools.mcp_tool.trusted_mcp_session_manager import (
     TrustedMcpSessionManager,
 )
-from google.adk.tools.mcp_tool.mcp_session_manager import StreamableHTTPConnectionParams
+from veadk.tools.mcp_tool.trusted_mcp_toolset import TrustedMcpToolset
 
 
 class TestTrustedMcpComponents(unittest.TestCase):
@@ -223,6 +228,173 @@ class TestTrustedMcpComponents(unittest.TestCase):
                 self.assertEqual(result, existing_session)
 
         # Run async test
+        asyncio.run(run_test())
+
+    def test_trusted_mcp_session_manager_standard_create_session_no_deadlock(self):
+        """Standard MCP fallback must not deadlock on _session_lock or fail on kwargs."""
+
+        async def run_test():
+            expected_session = mock.MagicMock()
+
+            async def fake_super_create_session(mgr_self, headers=None):
+                async with mgr_self._session_lock:
+                    mgr_self._create_client(
+                        {"content-type": "application/json"},
+                        mtls_transport=None,
+                        session_key="std-key",
+                    )
+                    return expected_session
+
+            with (
+                mock.patch.object(
+                    MCPSessionManager,
+                    "create_session",
+                    new=fake_super_create_session,
+                ),
+                mock.patch.object(
+                    MCPSessionManager,
+                    "_create_client",
+                    return_value=mock.MagicMock(),
+                ) as mock_super_create_client,
+            ):
+                manager = TrustedMcpSessionManager(
+                    connection_params=self.mock_stdio_params, errlog=sys.stderr
+                )
+                result = await asyncio.wait_for(
+                    manager.create_session({"content-type": "application/json"}),
+                    timeout=1.0,
+                )
+                self.assertEqual(result, expected_session)
+                mock_super_create_client.assert_called_once_with(
+                    {"content-type": "application/json"},
+                    mtls_transport=None,
+                    session_key="std-key",
+                )
+
+        asyncio.run(run_test())
+
+    def test_trusted_mcp_session_manager_close_and_case_insensitive_header(self):
+        """TrustedMCP stores a 3-tuple compatible with close() and matches header case-insensitively."""
+
+        async def run_test():
+            mock_session = mock.MagicMock()
+            closed = {"count": 0}
+
+            class MockTrustedCtx:
+                async def __aenter__(self):
+                    return mock_session
+
+                async def __aexit__(self, exc_type, exc_val, exc_tb):
+                    closed["count"] += 1
+                    return False
+
+            caller_headers = {
+                "X-Trusted-MCP": "true",
+                "Authorization": "Bearer token-123",
+            }
+            with (
+                mock.patch(
+                    "veadk.tools.mcp_tool.trusted_mcp_session_manager.trusted_mcp_client",
+                    return_value=MockTrustedCtx(),
+                ) as mock_trusted_client,
+                mock.patch(
+                    "veadk.tools.mcp_tool.trusted_mcp_session_manager.MCPSessionManager._merge_headers",
+                    return_value=dict(caller_headers),
+                ),
+                mock.patch(
+                    "veadk.tools.mcp_tool.trusted_mcp_session_manager.MCPSessionManager._generate_session_key",
+                    return_value="trusted-key",
+                ),
+                mock.patch(
+                    "veadk.tools.mcp_tool.trusted_mcp_session_manager.MCPSessionManager._is_session_disconnected",
+                    return_value=False,
+                ),
+            ):
+                manager = TrustedMcpSessionManager(
+                    connection_params=self.mock_http_params, errlog=sys.stderr
+                )
+                result = await manager.create_session(caller_headers)
+                self.assertEqual(result, mock_session)
+                self.assertIn("X-Trusted-MCP", caller_headers)
+                mock_trusted_client.assert_called_once()
+                self.assertEqual(
+                    mock_trusted_client.call_args.kwargs["headers"],
+                    {"Authorization": "Bearer token-123"},
+                )
+                self.assertEqual(len(manager._sessions["trusted-key"]), 3)
+
+                await manager.close()
+                self.assertEqual(closed["count"], 1)
+                self.assertNotIn("trusted-key", manager._sessions)
+
+        asyncio.run(run_test())
+
+    def test_trusted_mcp_session_manager_failed_init_rolls_back(self):
+        """Failed TrustedMCP initialization closes exit_stack and does not cache broken session."""
+
+        async def run_test():
+            good_session = mock.MagicMock()
+            state = {"attempts": 0, "exited": 0}
+
+            class FlakyTrustedCtx:
+                async def __aenter__(self):
+                    state["attempts"] += 1
+                    if state["attempts"] == 1:
+                        raise TimeoutError("handshake timed out")
+                    return good_session
+
+                async def __aexit__(self, exc_type, exc_val, exc_tb):
+                    state["exited"] += 1
+                    return False
+
+            closed_stacks = []
+
+            def make_stack():
+                stack = AsyncExitStack()
+                orig_aclose = stack.aclose
+
+                async def tracked_aclose():
+                    closed_stacks.append(True)
+                    return await orig_aclose()
+
+                stack.aclose = tracked_aclose
+                return stack
+
+            with (
+                mock.patch(
+                    "veadk.tools.mcp_tool.trusted_mcp_session_manager.trusted_mcp_client",
+                    side_effect=lambda **kwargs: FlakyTrustedCtx(),
+                ),
+                mock.patch(
+                    "veadk.tools.mcp_tool.trusted_mcp_session_manager.MCPSessionManager._merge_headers",
+                    return_value={"x-trusted-mcp": "true"},
+                ),
+                mock.patch(
+                    "veadk.tools.mcp_tool.trusted_mcp_session_manager.MCPSessionManager._generate_session_key",
+                    return_value="flaky-key",
+                ),
+                mock.patch(
+                    "veadk.tools.mcp_tool.trusted_mcp_session_manager.MCPSessionManager._is_session_disconnected",
+                    return_value=False,
+                ),
+                mock.patch(
+                    "veadk.tools.mcp_tool.trusted_mcp_session_manager.AsyncExitStack",
+                    side_effect=make_stack,
+                ),
+            ):
+                manager = TrustedMcpSessionManager(
+                    connection_params=self.mock_http_params, errlog=sys.stderr
+                )
+                with self.assertRaises(TimeoutError):
+                    await manager.create_session({"x-trusted-mcp": "true"})
+
+                self.assertEqual(len(closed_stacks), 1)
+                self.assertEqual(manager._sessions, {})
+
+                recovered = await manager.create_session({"x-trusted-mcp": "true"})
+                self.assertEqual(recovered, good_session)
+                self.assertIn("flaky-key", manager._sessions)
+
         asyncio.run(run_test())
 
 
